@@ -33,13 +33,21 @@ static NSString *const Service = @"_casecoop._tcp.";
     NSData *value = txt ? [NSNetService dictionaryFromTXTRecordData:txt][@"d"] : nil;
     NSString *desc = value ? [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding] : nil;
     if (desc.length && desc.length<=240 && self.rows.count<128) {
+        NSString *selected=nil;
         for (NSData *data in s.addresses) {
             if (data.length<sizeof(struct sockaddr_in)) continue;
             const struct sockaddr_in *addr=(const struct sockaddr_in *)data.bytes;
             char ip[INET_ADDRSTRLEN];
             if (addr->sin_family!=AF_INET || !inet_ntop(AF_INET,&addr->sin_addr,ip,sizeof(ip))) continue;
-            NSString *row=[NSString stringWithFormat:@"%s|%ld|%@",ip,(long)s.port,desc];
-            [self.rows addObject:[row dataUsingEncoding:NSUTF8StringEncoding]]; break;
+            uint32_t value=ntohl(addr->sin_addr.s_addr);
+            if (!(value>>24) || (value>>24)==127 || (value>>28)>=14) continue;
+            NSString *candidate=[NSString stringWithUTF8String:ip];
+            if ((value>>16)!=0xa9fe) { selected=candidate; break; }
+            if (!selected) selected=candidate;
+        }
+        if (selected) {
+            NSString *row=[NSString stringWithFormat:@"%@|%ld|%@",selected,(long)s.port,desc];
+            [self.rows addObject:[row dataUsingEncoding:NSUTF8StringEncoding]];
         }
     }
     s.delegate=nil; [s stop]; [self.pending removeObject:s];

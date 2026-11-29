@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo;
 import android.os.Handler;
 import android.os.Looper;
 import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.UUID;
@@ -86,16 +87,37 @@ public final class RoomBrowser {
             public void onServiceResolved(NsdServiceInfo s) {
                 main.post(() -> {
                     resolving = false;
-                    if (epoch == generation && s.getHost() instanceof Inet4Address) {
+                    InetAddress host = preferredAddress(s);
+                    if (epoch == generation && host != null) {
                         byte[] d = s.getAttributes().get("d");
                         if(d != null && d.length <= 240) synchronized(rows) {
-                            if(rows.size() < 128) rows.add(s.getHost().getHostAddress()+"|"+s.getPort()+"|"+new String(d,StandardCharsets.UTF_8));
+                            if(rows.size() < 128) rows.add(host.getHostAddress()+"|"+s.getPort()+"|"+new String(d,StandardCharsets.UTF_8));
                         }
                     }
                     next();
                 });
             }
         }); } catch (RuntimeException e) { resolving = false; }
+    }
+
+    private static InetAddress preferredAddress(NsdServiceInfo info) {
+        int api = android.os.Build.VERSION.SDK_INT;
+        if (api >= 34 || (api == 33 && android.os.ext.SdkExtensions.getExtensionVersion(33) >= 7)) {
+            return selectIPv4(info.getHostAddresses());
+        }
+        // Older resolvers expose a single address on the service's selected network.
+        return selectIPv4(java.util.Collections.singletonList(info.getHost()));
+    }
+
+    static InetAddress selectIPv4(Iterable<InetAddress> addresses) {
+        InetAddress selected = null;
+        int best = 0;
+        for (InetAddress ip : addresses) {
+            if (!(ip instanceof Inet4Address) || ip.isAnyLocalAddress() || ip.isLoopbackAddress() || ip.isMulticastAddress()) continue;
+            int score = ip.isLinkLocalAddress() ? 1 : ip.isSiteLocalAddress() ? 3 : 2;
+            if (score > best) { selected = ip; best = score; }
+        }
+        return selected;
     }
 
     public String read() { synchronized(rows) {return rows.poll();} }

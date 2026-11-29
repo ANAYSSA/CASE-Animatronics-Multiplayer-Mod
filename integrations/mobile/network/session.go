@@ -1,0 +1,565 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+const defaultPort = 47772
+
+type person struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
+}
+type roomInfo struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+	Name    string `json:"name"`
+	Players int    `json:"players"`
+	Started bool   `json:"started"`
+	Locked  bool   `json:"locked"`
+}
+type snapshot struct {
+	Host        bool       `json:"host"`
+	Connected   bool       `json:"connected"`
+	Connecting  bool       `json:"connecting"`
+	Started     bool       `json:"started"`
+	Locked      bool       `json:"locked"`
+	LocalID     string     `json:"localId"`
+	Room        string     `json:"room"`
+	Status      string     `json:"status"`
+	Port        int        `json:"port"`
+	Players     []person   `json:"players"`
+	Rooms       []roomInfo `json:"rooms"`
+	Addresses   []string   `json:"addresses"`
+	LatestWorld *string    `json:"latestWorld,omitempty"`
+}
+type event struct {
+	Kind   string `json:"kind"`
+	Player string `json:"player,omitempty"`
+	Data   string `json:"data,omitempty"`
+}
+type request struct {
+	Op, Name, Room, Password, Address, Data string
+	Port                                    *int
+	Players                                 int
+	Started, Locked, Brief                  bool
+}
+type reply struct {
+	OK    bool      `json:"ok"`
+	Error string    `json:"error,omitempty"`
+	State *snapshot `json:"state,omitempty"`
+}
+type session struct {
+	mu                                                                    sync.Mutex
+	epoch, scan                                                           uint64
+	scanUntil                                                             time.Time
+	closed                                                                bool
+	listener                                                              net.Listener
+	responder, browser                                                    *net.UDPConn
+	clients                                                               map[*peer]bool
+	players                                                               map[string]person
+	rooms                                                                 map[string]roomInfo
+	name, room, password, address, localID, roomID, status, latest        string
+	addresses                                                             []string
+	port                                                                  int
+	connected, connecting, started, locked, hasWorld, changed, worldEvent bool
+	events                                                                []event
+	eventBytes                                                            int
+	key                                                                   *rsa.PrivateKey
+}
+
+func newSession() *session {
+	s := &session{}
+	s.resetLocked()
+	s.status = "Локальная сеть"
+	return s
+}
+func (s *session) resetLocked() {
+	s.epoch++
+	s.scan++
+	s.scanUntil = time.Time{}
+	if s.listener != nil {
+		s.listener.Close()
+	}
+	s.listener = nil
+	if s.responder != nil {
+		s.responder.Close()
+	}
+	s.responder = nil
+	if s.browser != nil {
+		s.browser.Close()
+	}
+	s.browser = nil
+	for p := range s.clients {
+		p.close()
+	}
+	s.clients = make(map[*peer]bool)
+	s.players = make(map[string]person)
+	s.rooms = make(map[string]roomInfo)
+	s.name, s.room, s.password, s.address, s.localID, s.roomID, s.latest = "", "", "", "", "", "", ""
+	s.port = 0
+	s.connected = false
+	s.connecting = false
+	s.started = false
+	s.locked = false
+	s.hasWorld = false
+	s.changed = true
+	s.worldEvent = false
+	s.events = nil
+	s.eventBytes = 0
+	s.addresses = nil
+}
+func (s *session) stateLocked(full bool) snapshot {
+	st := snapshot{Host: s.listener != nil, Connected: s.connected, Connecting: s.connecting, Started: s.started, Locked: s.locked, LocalID: s.localID, Room: s.room, Status: s.status, Port: s.port, Players: []person{}, Rooms: []roomInfo{}, Addresses: append([]string{}, s.addresses...)}
+	if full {
+		v := s.latest
+		st.LatestWorld = &v
+	}
+	for _, p := range s.players {
+		st.Players = append(st.Players, p)
+	}
+	sort.Slice(st.Players, func(i, j int) bool {
+		a, b := st.Players[i], st.Players[j]
+		if a.ID == "host" {
+			return b.ID != "host"
+		}
+		if b.ID == "host" {
+			return false
+		}
+		if a.Name == b.Name {
+			return a.ID < b.ID
+		}
+		return a.Name < b.Name
+	})
+	for _, r := range s.rooms {
+		st.Rooms = append(st.Rooms, r)
+	}
+	sort.Slice(st.Rooms, func(i, j int) bool {
+		a, b := st.Rooms[i], st.Rooms[j]
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		if a.Address != b.Address {
+			return a.Address < b.Address
+		}
+		return a.Port < b.Port
+	})
+	return st
+}
+func (s *session) next() (event, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed {
+		s.changed = false
+		return event{Kind: "changed"}, true
+	}
+	if len(s.events) > 0 {
+		e := s.events[0]
+		s.events[0] = event{}
+		s.events = s.events[1:]
+		s.eventBytes -= len(e.Data) + len(e.Player) + 32
+		return e, true
+	}
+	if s.worldEvent {
+		s.worldEvent = false
+		return event{Kind: "world", Data: s.latest}, true
+	}
+	return event{}, false
+}
+func (s *session) addInput(id, data string) bool {
+	size := len(id) + len(data) + 32
+	if size+s.eventBytes > 4*maxWorld {
+		return false
+	}
+	s.eventBytes += size
+	s.events = append(s.events, event{Kind: "command", Player: id, Data: data})
+	return true
+}
+func (s *session) broadcast(b []byte, except *peer) {
+	for p := range s.clients {
+		if p != except && p.id != "" {
+			p.queue(b)
+		}
+	}
+}
+func (s *session) call(r request) reply {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return reply{Error: "Session is closed"}
+	}
+	err := s.operate(r)
+	if err != nil {
+		return reply{Error: err.Error()}
+	}
+	st := s.stateLocked(r.Op == "state" && !r.Brief)
+	return reply{OK: true, State: &st}
+}
+func (s *session) operate(r request) error {
+	port := defaultPort
+	if r.Port != nil {
+		port = *r.Port
+	}
+	switch r.Op {
+	case "host", "join":
+		name := strings.TrimSpace(r.Name)
+		room := strings.TrimSpace(r.Room)
+		if !validName(name, 32) || len(utf16.Encode([]rune(r.Password))) > 128 || port < 0 || port > 65535 {
+			return errors.New("Проверьте имя, пароль и порт")
+		}
+		if r.Op == "host" {
+			if !validName(room, 48) {
+				return errors.New("Введите имя комнаты")
+			}
+			id, e := randomID()
+			if e != nil {
+				return e
+			}
+			s.resetLocked()
+			listener, e := net.Listen("tcp4", net.JoinHostPort("", strconv.Itoa(port)))
+			if e != nil {
+				return e
+			}
+			s.listener = listener
+			s.roomID = id
+			s.localID = "host"
+			s.room = room
+			s.name = name
+			s.password = r.Password
+			s.locked = r.Password != ""
+			s.connected = true
+			s.status = "Лобби создано"
+			s.port = listener.Addr().(*net.TCPAddr).Port
+			s.players["host"] = person{"host", name, true}
+			s.addresses = localAddresses()
+			go s.accept(listener, s.epoch)
+			s.advertiseLocked()
+			return nil
+		}
+		ip := net.ParseIP(r.Address)
+		if ip == nil || ip.To4() == nil || port == 0 {
+			return errors.New("Введите IPv4-адрес и порт")
+		}
+		s.resetLocked()
+		s.address = ip.String()
+		s.port = port
+		s.name = name
+		s.password = r.Password
+		s.beginDialLocked()
+	case "reconnect":
+		if s.address == "" || s.listener != nil {
+			return errors.New("Нет предыдущего подключения")
+		}
+		s.epoch++
+		for p := range s.clients {
+			p.close()
+		}
+		s.clients = make(map[*peer]bool)
+		s.players = make(map[string]person)
+		s.beginDialLocked()
+	case "leave":
+		s.resetLocked()
+		s.status = "Вы вышли из лобби"
+	case "start":
+		if s.listener == nil {
+			return errors.New("Только ведущий может начать игру")
+		}
+		if !s.started {
+			s.started = true
+			s.status = "Игра идёт"
+			s.changed = true
+			s.broadcast(packet(start, ""), nil)
+		}
+	case "command":
+		if !s.started || !s.connected || len(r.Data) > maxInput || !utf8.ValidString(r.Data) {
+			return errors.New("Недоступная или слишком большая команда")
+		}
+		if s.listener != nil {
+			if !s.addInput(s.localID, r.Data) {
+				return errors.New("Очередь команд заполнена")
+			}
+		} else {
+			for p := range s.clients {
+				if p.id == "host" {
+					p.queue(packet(input, r.Data))
+				}
+			}
+		}
+	case "world":
+		if !s.started || s.listener == nil || len(r.Data) > maxWorld || !utf8.ValidString(r.Data) {
+			return errors.New("Недоступный или слишком большой снимок мира")
+		}
+		s.latest = r.Data
+		s.hasWorld = true
+		s.broadcast(packet(world, r.Data), nil)
+	case "discover":
+		s.discoverLocked()
+	case "reportRoom":
+		if !s.reportLocked(roomInfo{r.Address, port, r.Room, r.Players, r.Started, r.Locked}) {
+			return errors.New("Неверная запись комнаты")
+		}
+	case "state":
+	default:
+		return errors.New("Unknown operation")
+	}
+	return nil
+}
+func (s *session) accept(l net.Listener, epoch uint64) {
+	for {
+		c, e := l.Accept()
+		if e != nil {
+			return
+		}
+		p := newPeer(c)
+		s.mu.Lock()
+		if s.epoch != epoch {
+			s.mu.Unlock()
+			p.close()
+			return
+		}
+		s.clients[p] = true
+		roomID, secret := s.roomID, s.password
+		s.mu.Unlock()
+		go s.hostPeer(p, epoch, roomID, secret)
+	}
+}
+func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
+	defer s.disconnected(p, epoch, "")
+	p.conn.SetReadDeadline(time.Now().Add(12 * time.Second))
+	n, e := randomID()
+	if e != nil {
+		return
+	}
+	nonce := "CASECOOP/1:" + roomID + ":" + n
+	if writePacket(p.conn, packet(challenge, nonce)) != nil {
+		return
+	}
+	k, b, e := readPacket(p.conn, maxInput)
+	if e != nil || k != login {
+		return
+	}
+	id, name, e := verifyLogin(secret, nonce, b)
+	if e != nil {
+		writePacket(p.conn, packet(reject, "password"))
+		return
+	}
+	s.mu.Lock()
+	if s.epoch != epoch {
+		s.mu.Unlock()
+		return
+	}
+	for old := range s.clients {
+		if old.id == id {
+			old.id = ""
+			old.close()
+		}
+	}
+	p.id = id
+	s.players[id] = person{id, name, true}
+	p.queue(packet(welcome, id+"\x00"+s.room+"\x00"+flag(s.locked)))
+	for _, m := range s.players {
+		p.queue(memberFrame(m))
+	}
+	s.broadcast(memberFrame(s.players[id]), p)
+	if s.started {
+		p.queue(packet(start, ""))
+		if s.hasWorld {
+			p.queue(packet(world, s.latest))
+		}
+	}
+	s.changed = true
+	s.mu.Unlock()
+	go p.writeLoop()
+	for {
+		p.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		k, b, e = readPacket(p.conn, maxInput)
+		if e != nil {
+			return
+		}
+		s.mu.Lock()
+		valid := s.epoch == epoch && p.id == id && ((k == heartbeat && b == "") || (k == input && s.started && s.addInput(id, b)))
+		s.mu.Unlock()
+		if !valid {
+			return
+		}
+	}
+}
+func flag(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+func isFlag(s string) bool        { return s == "0" || s == "1" }
+func memberFrame(m person) []byte { return packet(member, m.ID+"\x00"+m.Name+"\x00"+flag(m.Online)) }
+func (s *session) disconnected(p *peer, epoch uint64, reason string) {
+	p.close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return
+	}
+	delete(s.clients, p)
+	if s.listener != nil {
+		if m, ok := s.players[p.id]; ok {
+			m.Online = false
+			s.players[p.id] = m
+			s.broadcast(memberFrame(m), nil)
+			s.changed = true
+		}
+		return
+	}
+	s.clientLostLocked(reason)
+}
+func (s *session) clientLostLocked(reason string) {
+	s.connected = false
+	s.connecting = false
+	s.started = false
+	s.players = make(map[string]person)
+	s.changed = true
+	if reason == "" {
+		reason = "Связь с ведущим потеряна"
+	}
+	s.status = reason
+}
+func (s *session) beginDialLocked() {
+	s.connecting = true
+	s.connected = false
+	s.started = false
+	s.changed = true
+	s.status = "Подключение…"
+	go s.dial(s.epoch, net.JoinHostPort(s.address, strconv.Itoa(s.port)), s.name, s.password, s.key)
+}
+func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.PrivateKey) {
+	var e error
+	if key == nil {
+		key, e = rsa.GenerateKey(rand.Reader, 2048)
+		if e != nil {
+			s.dialFailure(epoch, e.Error())
+			return
+		}
+	}
+	c, e := net.DialTimeout("tcp4", address, 8*time.Second)
+	if e != nil {
+		s.dialFailure(epoch, "Не удалось подключиться к ведущему")
+		return
+	}
+	p := newPeer(c)
+	s.mu.Lock()
+	if s.epoch != epoch {
+		s.mu.Unlock()
+		p.close()
+		return
+	}
+	s.key = key
+	s.clients[p] = true
+	s.mu.Unlock()
+	reason := ""
+	defer func() { s.disconnected(p, epoch, reason) }()
+	c.SetReadDeadline(time.Now().Add(12 * time.Second))
+	k, b, e := readPacket(c, maxInput)
+	if e != nil || k != challenge {
+		return
+	}
+	credentials, e := makeLogin(secret, b, name, key)
+	if e != nil {
+		return
+	}
+	roomID := strings.Split(b, ":")[1]
+	if writePacket(c, packet(login, credentials)) != nil {
+		return
+	}
+	k, b, e = readPacket(c, maxInput)
+	if e != nil {
+		return
+	}
+	if k == reject {
+		reason = "Вход отклонён. Проверьте пароль"
+		return
+	}
+	f := strings.Split(b, "\x00")
+	if k != welcome || len(f) != 3 || f[0] != identityID(&key.PublicKey) || !validName(f[1], 48) || !isFlag(f[2]) {
+		return
+	}
+	s.mu.Lock()
+	if s.epoch != epoch {
+		s.mu.Unlock()
+		return
+	}
+	p.id = "host"
+	s.localID = f[0]
+	s.room = f[1]
+	s.locked = f[2] == "1"
+	s.connecting = false
+	s.connected = true
+	if s.roomID != roomID {
+		s.latest = ""
+		s.hasWorld = false
+	}
+	s.roomID = roomID
+	s.status = "В лобби"
+	s.changed = true
+	s.mu.Unlock()
+	go p.writeLoop()
+	for {
+		c.SetReadDeadline(time.Now().Add(30 * time.Second))
+		k, b, e = readPacket(c, maxWorld)
+		if e != nil {
+			return
+		}
+		s.mu.Lock()
+		valid := s.epoch == epoch && s.receiveHostLocked(k, b)
+		s.mu.Unlock()
+		if !valid {
+			return
+		}
+	}
+}
+func (s *session) dialFailure(epoch uint64, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch == epoch {
+		s.clientLostLocked(reason)
+	}
+}
+func (s *session) receiveHostLocked(k byte, b string) bool {
+	switch k {
+	case heartbeat:
+		return b == ""
+	case member:
+		f := strings.Split(b, "\x00")
+		if len(f) != 3 || !validID(f[0]) || !validName(f[1], 32) || !isFlag(f[2]) {
+			return false
+		}
+		s.players[f[0]] = person{f[0], f[1], f[2] == "1"}
+		s.changed = true
+	case start:
+		if s.started || b != "" {
+			return false
+		}
+		s.started = true
+		s.status = "Игра идёт"
+		s.changed = true
+	case world:
+		if !s.started {
+			return false
+		}
+		s.latest = b
+		s.hasWorld = true
+		s.worldEvent = true
+	default:
+		return false
+	}
+	return true
+}

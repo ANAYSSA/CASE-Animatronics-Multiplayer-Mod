@@ -1,8 +1,20 @@
 # Test results
 
-The transport hosted nine guests in one room on an Apple silicon Mac. All nine received the same world snapshot. The device tests below remain open before this source preview can be called a playable mobile build.
+## Mobile integration in 0.2.0-alpha.1
 
-## Checks run
+| Check | Observed result |
+| --- | --- |
+| iPhone host | On a physical iPhone, the test app opened the CASE menu, created a Wi-Fi room and entered the original police station from **Начать игру**. The menu showed ∞. The on-device test used an earlier development revision of the release candidate. |
+| iPhone host and Android guest | The Android Unity player running in an emulator joined the physical iPhone's investigation. A session trace recorded 332 world updates. This covers the connection and station entry. |
+| Two Android Unity players | Two emulators ran the station together. The host stayed still while the guest moved about 4.35 m. The guest's name was visible on the host. All four detective outfits were rendered in the Android player. |
+| Installation packages | The Android signature, supported ARM libraries, iOS development signature and Unity game inputs were verified. Verification of both final archives checked the SDK settings change against each original game's decompressed resources. |
+| Station data and encounters | The two station builds agree on 23 story identifiers, 12 checkpoint paths and three animatronics. A code-level test exercised 100 encounters. [Station checks](../integrations/mobile/game/tests/station.md) |
+
+The real iPhone and a **physical Android handset** still need a joint playthrough. Full story completion, live death and respawn, persistent performance under load and ad behavior over extended play remain open. A guest who advances a local cutscene before the host can temporarily see a different sequence. The iOS package includes additional fixes made after the iPhone session.
+
+## Earlier Unity source package checks
+
+The following tests cover the source package released as 0.1.0-preview.1. Its transport delivered the same world snapshot to nine guests on an Apple silicon Mac.
 
 | Check | Result and coverage |
 | --- | --- |
@@ -95,4 +107,4 @@ python3 Tests/Ipa/test_inspect.py
 | Original police station on multiple devices | Complete an investigation. Check that detectives see one another and the same enemies, doors, keycards and story progression. Exercise deaths and respawns, checkpoints, sound, nested interactions and reconnect during play. Compare the original solo save and menu behavior before and after integration. |
 | Target phones under load | Measure frame time, bandwidth and memory at representative player counts. The ten-person socket check establishes a working local test case. Practical phone capacity requires those measurements. |
 
-The preview currently has no end-to-end mobile session result or signed game binary. [Build and installation requirements](../README.md)
+The public release includes the mod and its local build tools. [Mobile build and installation guide](../integrations/mobile/README.md)
