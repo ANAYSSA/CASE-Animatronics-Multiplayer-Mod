@@ -53,6 +53,7 @@ static UIWindow *GameWindow(void) {
 
 @implementation CaseLobby {
     UIView *overlay;
+    UIButton *skipIntro;
     UIStackView *list;
     UIScrollView *scroll;
     UILabel *notice;
@@ -123,7 +124,7 @@ static UIWindow *GameWindow(void) {
     label.font = [self font:16]; label.textAlignment = NSTextAlignmentCenter; label.numberOfLines = 0;
     [list addArrangedSubview:label];
 }
-- (UIButton *)button:(NSString *)text accent:(BOOL)accent action:(void (^)(void))action {
+- (UIButton *)styledButton:(NSString *)text accent:(BOOL)accent action:(void (^)(void))action {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.titleLabel.font = [self font:20]; b.titleLabel.adjustsFontSizeToFitWidth = YES;
     [b setTitle:text forState:UIControlStateNormal]; [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -136,7 +137,33 @@ static UIWindow *GameWindow(void) {
     b.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     b.accessibilityLabel = text;
     [b addAction:[UIAction actionWithHandler:^(UIAction *_) { action(); }] forControlEvents:UIControlEventTouchUpInside];
-    [b.heightAnchor constraintEqualToConstant:44].active = YES; [list addArrangedSubview:b]; return b;
+    return b;
+}
+- (UIButton *)button:(NSString *)text accent:(BOOL)accent action:(void (^)(void))action {
+    UIButton *b = [self styledButton:text accent:accent action:action];
+    [b.heightAnchor constraintEqualToConstant:44].active = YES;
+    [list addArrangedSubview:b];
+    return b;
+}
+- (void)updateIntroButton:(BOOL)visible {
+    if (!visible) {
+        [skipIntro removeFromSuperview];
+        skipIntro = nil;
+        return;
+    }
+    if (skipIntro) return;
+    UIWindow *window = GameWindow();
+    if (!window) return;
+    skipIntro = [self styledButton:@"Пропустить" accent:NO action:^{ case_game_skip_intro(); }];
+    skipIntro.translatesAutoresizingMaskIntoConstraints = NO;
+    [window addSubview:skipIntro];
+    UILayoutGuide *safe = window.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [skipIntro.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [skipIntro.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+        [skipIntro.widthAnchor constraintEqualToConstant:148],
+        [skipIntro.heightAnchor constraintEqualToConstant:44]
+    ]];
 }
 - (UITextField *)field:(NSString *)value hint:(NSString *)hint secret:(BOOL)secure {
     UITextField *f = [UITextField new];
@@ -219,7 +246,9 @@ static UIWindow *GameWindow(void) {
             title.text=@"Найти игру";
             if (![state[@"rooms"] count]) [self label:browsing ? @"Поиск в локальной сети…" : @"Комнаты не найдены. Проверьте сеть Wi-Fi."];
             for (NSDictionary *r in state[@"rooms"]) {
-                NSString *label=[NSString stringWithFormat:@"%@   ·   %@ игроков%@",r[@"name"],r[@"players"],[r[@"locked"] boolValue] ? @"   ·   Пароль" : @""];
+                NSString *label=[NSString stringWithFormat:@"%@   ·   %@ игроков%@%@",r[@"name"],r[@"players"],
+                    [r[@"started"] boolValue] ? @"   ·   в игре" : @"",
+                    [r[@"locked"] boolValue] ? @"   ·   Пароль" : @""];
                 [self button:label accent:NO action:^{selectedRoom=r;if ([r[@"locked"] boolValue]) [self show:Password];else [self join:r secret:@""]; }];
             }
             [self button:@"Обновить" accent:YES action:^{ [self scan]; }]; break; }
@@ -312,6 +341,7 @@ static UIWindow *GameWindow(void) {
     nextPoll=CACurrentMediaTime()+.5;
     NSDictionary *r=Request(@{@"op":@"state",@"brief":@YES}); if(!r[@"state"]) return;
     state=r[@"state"]; BOOL connected=[state[@"connected"] boolValue], playing=[state[@"started"] boolValue];
+    [self updateIntroButton:playing && page==Hidden && [state[@"host"] boolValue] && case_game_can_skip_intro()];
     roomAddresses=page==Room && [state[@"host"] boolValue] ? CaseRoomAddresses() : nil;
     NSString *published=nil; int port=0;
     if ([state[@"host"] boolValue] && connected) {

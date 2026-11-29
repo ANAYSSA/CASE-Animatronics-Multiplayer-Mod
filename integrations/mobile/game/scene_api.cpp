@@ -13,7 +13,7 @@ bool Engine::load(void*(*resolve)(const char*)) {
     BIND(method_get_param_count); BIND(method_is_generic); BIND(method_get_return_type); BIND(type_get_name);
     BIND(class_from_type); BIND(type_get_object); BIND(object_new); BIND(runtime_invoke); BIND(object_unbox);
     BIND(string_new); BIND(string_length); BIND(string_chars); BIND(class_get_field_from_name);
-    BIND(field_get_value_object); BIND(field_set_value); BIND(array_new); BIND(array_length);
+    BIND(field_get_value_object); BIND(field_set_value); BIND(field_set_value_object); BIND(array_new); BIND(array_length);
     BIND(array_object_header_size); BIND(gchandle_new); BIND(gchandle_get_target); BIND(gchandle_free); BIND(free);
 #undef BIND
     auto domain=domain_get(); if(!domain)return false;

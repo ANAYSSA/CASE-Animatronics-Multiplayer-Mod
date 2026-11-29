@@ -10,6 +10,6 @@ class Entry {
     bool selected{};
 public:
     void tick(double now, void(*open)());
-    bool launch();
+    bool launch(bool fromStation=false);
 };
 }

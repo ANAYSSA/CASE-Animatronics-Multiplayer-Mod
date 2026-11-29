@@ -9,6 +9,8 @@ void case_game_tick(void *(*resolve)(const char *), const char *data_dir,
 uint64_t case_game_session(void);
 void case_game_appearance(int index);
 void case_game_respawn(void);
+int case_game_can_skip_intro(void);
+void case_game_skip_intro(void);
 void case_game_retry_launch(void);
 int case_game_station_attached(void);
 int case_game_needs_respawn(void);

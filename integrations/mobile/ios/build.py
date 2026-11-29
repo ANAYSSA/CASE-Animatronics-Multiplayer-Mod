@@ -88,7 +88,8 @@ def copy_game(ipa, app, identifier):
         if hashlib.sha256((app / member).read_bytes()).hexdigest() != expected:
             raise ValueError("Unrecognized build-13 resource: " + member)
     plist.update(CFBundleIdentifier=identifier, CFBundleExecutable="CaseCoopHost", CFBundleName="CASECoop",
-                 CFBundleDisplayName="CASE Co-op", MinimumOSVersion="15.0",
+                 CFBundleDisplayName="CASE Co-op", CFBundleShortVersionString="1.0.4",
+                 CFBundleVersion="14", MinimumOSVersion="15.0",
                  NSLocalNetworkUsageDescription="Найдите друзей и играйте вместе в CASE по локальной сети.")
     services = list(plist.get("NSBonjourServices", []))
     if "_casecoop._tcp" not in services:

@@ -1,5 +1,6 @@
 #include "detective.hpp"
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -14,16 +15,21 @@ void parent(Obj go,Obj parentTransform){bool world=false;unity.call(unity.transf
 const char* roles[]={"Patrol","Security","Officer","Investigator"};
 }
 struct Detective::Model {
-    struct Clip{uint32_t count{};float duration{};size_t offset{};};
-    std::array<Clip,3> clips{};
+    struct Clip{uint32_t count{};float duration{};size_t offset{},rigStart{};};
+    std::vector<Clip> clips;
+    float standingHeight{},heel{};
     std::vector<Vec2> uv;
     std::vector<int32_t> indices;
     std::vector<uint8_t> frames;
+    std::vector<rig::Weights> weights;
+    std::vector<rig::Frame> sockets;
     Ref material,texture;
     ~Model(){if(unity.loaded){unity.destroy(material.get());unity.destroy(texture.get());}}
     void load(const std::string& path){
         auto& u=unity;std::ifstream in(path+".ccm",std::ios::binary);
-        char magic[4];read(in,magic,4);if(memcmp(magic,"CCM1",4))throw std::runtime_error("character format");
+        char magic[4];read(in,magic,4);if(memcmp(magic,"CCM1",4)==0)clips.resize(3);
+        else if(memcmp(magic,"CCM2",4)==0 || memcmp(magic,"CCM3",4)==0)clips.resize(7);
+        else throw std::runtime_error("character format");
         auto n=scalar<uint32_t>(in),ni=scalar<uint32_t>(in);
         if(!n||n>16000||!ni||ni>120000||ni%3)throw std::runtime_error("character mesh dimensions");
         uv.resize(n);indices.resize(ni);read(in,uv.data(),n*sizeof(Vec2));read(in,indices.data(),ni*4);
@@ -35,6 +41,13 @@ struct Detective::Model {
             clip.offset=frames.size();size_t count=size_t(n)*9*clip.count;
             frames.resize(clip.offset+count);read(in,frames.data()+clip.offset,count);
         }
+        int16_t bottom=32767,top=-32768;
+        for(size_t i=0;i<n;i++){
+            int16_t y;memcpy(&y,frames.data()+i*6+2,2);
+            bottom=std::min(y,bottom);top=std::max(y,top);
+        }
+        standingHeight=(top-bottom)*.001f;heel=bottom*.001f;
+        if(standingHeight<1 || standingHeight>2.5f)throw std::runtime_error("invalid character standing height");
         auto shader=u.stat(u.core("Shader"),"Find","System.String",{u.string_new("Standard")});
         if(!shader)shader=u.stat(u.core("Shader"),"Find","System.String",{u.string_new("Mobile/Diffuse")});
         if(!shader)throw std::runtime_error("CASE diffuse shader missing");
@@ -45,16 +58,34 @@ struct Detective::Model {
         char atlas[4];read(in,atlas,4);int side=scalar<uint32_t>(in);
         if(memcmp(atlas,"RGBA",4)||side!=512)throw std::runtime_error("character pixel atlas");
         u.call(tex,".ctor","System.Int32,System.Int32",{&side,&side});
-        auto pixels=u.method(texClass,"SetPixels","System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color[],System.Int32");
-        if(!pixels)throw std::runtime_error("texture upload unavailable");
-        int x=0,mip=0,rows=32;Ref colors(u.array_new(u.core("Color"),side*rows));
-        std::vector<uint8_t> bytes(size_t(side)*rows*4);
-        for(int y=0;y<side;y+=rows){
-            read(in,bytes.data(),bytes.size());auto* c=u.elements<Color>(colors.get());
-            for(size_t i=0;i<bytes.size()/4;i++)c[i]={bytes[4*i]/255.f,bytes[4*i+1]/255.f,bytes[4*i+2]/255.f,bytes[4*i+3]/255.f};
-            u.invoke(pixels,tex,{&x,&y,&side,&rows,colors.get(),&mip});
+        if(auto packed=u.method(texClass,"SetPixels32","UnityEngine.Color32[]")){
+            // The atlas already stores Unity's Color32 layout in bottom-up row order.
+            // Android retains this API. Copy straight into the managed upload array.
+            Ref colors(u.array_new(u.core("Color32"),size_t(side)*side));
+            read(in,u.elements<uint8_t>(colors.get()),size_t(side)*side*4);
+            u.invoke(packed,tex,{colors.get()});
+        }else{
+            auto pixels=u.method(texClass,"SetPixels","System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color[],System.Int32");
+            if(!pixels)throw std::runtime_error("texture upload unavailable");
+            int x=0,mip=0,rows=32;Ref colors(u.array_new(u.core("Color"),side*rows));
+            std::vector<uint8_t> bytes(size_t(side)*rows*4);
+            for(int y=0;y<side;y+=rows){
+                read(in,bytes.data(),bytes.size());auto* c=u.elements<Color>(colors.get());
+                for(size_t i=0;i<bytes.size()/4;i++)c[i]={bytes[4*i]/255.f,bytes[4*i+1]/255.f,bytes[4*i+2]/255.f,bytes[4*i+3]/255.f};
+                u.invoke(pixels,tex,{&x,&y,&side,&rows,colors.get(),&mip});
+            }
         }
         bool mipmaps=true,discard=true;u.call(tex,"Apply","System.Boolean,System.Boolean",{&mipmaps,&discard});
+        if(memcmp(magic,"CCM3",4)==0){
+            char tag[4];read(in,tag,4);
+            if(memcmp(tag,"RIG1",4)!=0)throw std::runtime_error("missing detective socket frames");
+            weights.resize(n);read(in,weights.data(),sizeof(rig::Weights)*n);
+            for(auto& clip:clips){
+                clip.rigStart=sockets.size();
+                sockets.resize(sockets.size()+clip.count);
+                read(in,sockets.data()+clip.rigStart,clip.count*sizeof(rig::Frame));
+            }
+        }
         u.call(mat,"set_mainTexture","UnityEngine.Texture",{tex});
         if(u.value<bool>(u.call(mat,"HasProperty","System.String",{u.string_new("_Cutoff")}))){
             float cutoff=.45f;
@@ -64,10 +95,10 @@ struct Detective::Model {
     }
 };
 Detective::~Detective(){if(unity.loaded){unity.destroy(root.get());unity.destroy(mesh.get());unity.destroy(labelMaterial.get());}}
-void Detective::update(const std::string& directory,int style,const std::string& name,Vec3 feet,Quat rotation,
-                       bool moving,bool running,bool hidden,double time){
+void Detective::update(const std::string& directory,int style,const std::string& name,const VisualPose& pose,Quat cameraLook,double time,GearSource& source){
     auto& u=unity;style=style>=0&&style<4?style:0;
     if(style!=appearance){
+        const auto started=std::chrono::steady_clock::now();
         static std::map<int,std::weak_ptr<Model>> cache;
         auto next=cache[style].lock();
         if(!next){
@@ -78,7 +109,11 @@ void Detective::update(const std::string& directory,int style,const std::string&
         }
         if(!root.id){
             auto go=u.create("CASE co-op detective");if(!go)return;
-            root.reset(go);filter.reset(add(go,u.core("MeshFilter")));renderer.reset(add(go,u.core("MeshRenderer")));
+            root.reset(go);transform.reset(u.transform(go));filter.reset(add(go,u.core("MeshFilter")));renderer.reset(add(go,u.core("MeshRenderer")));
+            for(int i=0;i<2;++i){
+                auto hand=u.create(i==0?"Partner left grip":"Partner right grip");
+                parent(hand,transform.get());hands[i].reset(u.transform(hand));
+            }
             // This station TextMesh already has a font and renderer material on both players.
             // Its GameObject contains only Transform, MeshRenderer and TextMesh.
             auto tm=u.cls("UnityEngine.TextRenderingModule.dll","UnityEngine","TextMesh");
@@ -89,7 +124,7 @@ void Detective::update(const std::string& directory,int style,const std::string&
                 if(tag){
                     plate.reset(tag);parent(tag,u.transform(go));label.reset(u.component(tag,tm));
                     u.call(tag,"set_name","System.String",{u.string_new("Partner nickname")});
-                    Vec3 at{0,2.02f,0},scale{1,1,1};auto t=u.transform(tag);
+                    Vec3 at{0,2.02f,0},scale{1,1,1};auto t=u.transform(tag);plateTransform.reset(t);
                     u.call(t,"set_localPosition","UnityEngine.Vector3",{&at});
                     u.call(t,"set_localScale","UnityEngine.Vector3",{&scale});
                     u.call(label.get(),"set_text","System.String",{u.string_new("Detective")});u.active(tag,true);
@@ -105,7 +140,7 @@ void Detective::update(const std::string& directory,int style,const std::string&
                 }
             }else u.note("CASE station nickname font unavailable");
         }
-        model=std::move(next);appearance=style;frame=-1;
+        model=std::move(next);appearance=style;activeClip=-1;currentScale=0;blendVertices.clear();blendNormals.clear();
         if(mesh.id)u.destroy(mesh.get());
         auto m=u.object_new(u.core("Mesh"));u.call(m,".ctor");mesh.reset(m);
         size_t n=model->uv.size();
@@ -117,36 +152,117 @@ void Detective::update(const std::string& directory,int style,const std::string&
         u.call(renderer.get(),"set_material","UnityEngine.Material",{model->material.get()});
         if(u.call(renderer.get(),"get_sharedMaterial")==model->material.get())
             u.note(std::string("CASE station detective mesh and material attached: ")+roles[style]);
+        if(u.log){
+            auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            u.log((std::string("CASE avatar preparation ms ")+roles[style]+" "+std::to_string(elapsed)).c_str());
+        }
     }
     if(!root.id||!model)return;
-    u.active(root.get(),!hidden);if(hidden)return;
+    bool visible=!pose.hidden||pose.dead;
+    if(shown!=int(visible)){u.active(root.get(),visible);shown=int(visible);}
+    if(!visible){gear.hideSurface();return;}
     if(nickname!=name){
         auto display=name;std::replace(display.begin(),display.end(),'<','(');std::replace(display.begin(),display.end(),'>',')');
         u.call(label.get(),"set_text","System.String",{u.string_new(display.c_str())});nickname=name;
     }
-    auto rt=u.transform(root.get());
-    // The remote body turns with yaw. Looking down must not rotate its feet through the floor.
-    float yaw=std::atan2(2*(rotation.w*rotation.y+rotation.x*rotation.z),1-2*(rotation.x*rotation.x+rotation.y*rotation.y));
+    auto rt=transform.get();
+    // Use the sender's actual capsule dimensions. The station pivot is above its feet
+    // and its authored standing capsule is 2.4 units tall in both game versions.
+    bool crouched=pose.height<2.f;
+    float scale=(crouched?2.4f:pose.height)/model->standingHeight;
+    if(std::abs(currentScale-scale)>.005f){
+        currentScale=scale;Vec3 uniform{scale,scale,scale};
+        u.call(rt,"set_localScale","UnityEngine.Vector3",{&uniform});
+
+    }
+    Vec3 feet=pose.feet;feet.y-=model->heel*scale;
+    const auto& rotation=pose.rotation;
+    float yaw=pose.bodyYaw;
     Quat body{0,std::sin(yaw/2),0,std::cos(yaw/2)};
     u.call(rt,"set_position","UnityEngine.Vector3",{&feet});
     u.call(rt,"set_rotation","UnityEngine.Quaternion",{&body});
-    auto cam=u.stat(u.core("Camera"),"get_main");if(cam){
-        auto q=u.value<Quat>(u.call(u.transform(cam),"get_rotation"));
-        u.call(u.transform(plate.get()),"set_rotation","UnityEngine.Quaternion",{&q});
+    u.call(plateTransform.get(),"set_rotation","UnityEngine.Quaternion",{&cameraLook});
+    const bool actionEdge=interaction.observe(pose.generation,pose.gesture,time);
+    if(!wasDead && pose.dead)fallAt=time;
+    if(generation>=0 && (generation!=pose.generation || wasDead) && !pose.dead)riseAt=time;
+    generation=pose.generation;wasDead=pose.dead;
+    int clip=pose.moving?(pose.running?2:1):0;
+    bool once=false;
+    if(model->clips.size()==7){
+        if(pose.dead){clip=5;once=true;}
+        else if(time-riseAt<model->clips[6].duration){clip=6;once=true;}
+        else if(interaction.active(time,model->clips[4].duration)){clip=4;once=true;}
+        else if(crouched){clip=3;}
     }
-    int clip=moving?(running?2:1):0;const auto& c=model->clips[clip];
-    int k=int(std::fmod(time,c.duration)/c.duration*c.count)%c.count;
-    if(clip*128+k==frame)return;
-    frame=clip*128+k;
-    size_t n=model->uv.size();auto* raw=model->frames.data()+c.offset+size_t(k)*9*n;
-    auto* packedNormals=reinterpret_cast<const int8_t*>(raw+6*n);
-    auto* v=u.elements<Vec3>(vertices.get());auto* normalsOut=u.elements<Vec3>(normals.get());
+    const auto& c=model->clips[clip];
+    size_t n=model->uv.size();
+    auto* v=u.elements<Vec3>(vertices.get());
+    auto* normalsOut=u.elements<Vec3>(normals.get());
+    if(activeClip!=clip || (clip==4 && actionEdge)){
+        if(activeClip>=0){
+            blendVertices.assign(v,v+n);blendNormals.assign(normalsOut,normalsOut+n);transition=time;
+            previousRig=lastRig;
+        }
+        activeClip=clip;
+        clipStart=clip==5?fallAt:clip==6?riseAt:clip==4?interaction.start:time;
+    }
+    // Freeze a completed one-shot. Continue interpolating body and nameplate at display rate.
+    if(once && lastMeshTime>=clipStart+c.duration && time-transition>.15)return;
+    const double elapsed=std::max(0.,time-clipStart);
+    double phase=once ? std::min(1.,elapsed/c.duration)*(c.count-1)
+                      : std::fmod(elapsed,c.duration)/c.duration*c.count;
+    int k=std::min(int(c.count)-1,int(phase));
+    int next=once?std::min(int(c.count)-1,k+1):(k+1)%int(c.count);
+    float fraction=float(phase-k);
+    const auto* a=model->frames.data()+c.offset+size_t(k)*9*n;
+    const auto* b=model->frames.data()+c.offset+size_t(next)*9*n;
+    const auto* na=reinterpret_cast<const int8_t*>(a+6*n);
+    const auto* nb=reinterpret_cast<const int8_t*>(b+6*n);
+    float cross=float(std::clamp((time-transition)/.14,0.,1.));
+    if(cross>=1){blendVertices.clear();blendNormals.clear();}
+    const bool rigged=!model->sockets.empty();
+    const float smooth=std::clamp(static_cast<float>(time-lastMeshTime)/.18f,0.f,1.f);
+    const bool equipped=rigged && !pose.dead && !pose.hidden;
+    auto approach=[smooth](float& value,bool target){value+=(float(target)-value)*smooth;};
+    approach(tabletBlend,equipped && pose.gear.tabletUp);
+    approach(torchBlend,equipped && pose.gear.torchHeld);
+    approach(useBlend,equipped && pose.gear.usingLock);
+    rig::UpperBody upper(std::remainder(rig::yaw(rotation)-yaw,6.2831853f),rig::pitch(rotation),
+                         tabletBlend,torchBlend,useBlend,!pose.dead);
+    if(rigged){
+        lastRig=rig::between(model->sockets[c.rigStart+k],model->sockets[c.rigStart+next],fraction);
+        if(cross<1)lastRig=rig::between(previousRig,lastRig,cross);
+        for(int i=0;i<2;++i){
+            auto grip=upper.arms[i].socket(lastRig,i);
+            u.call(hands[i].get(),"set_localPosition","UnityEngine.Vector3",{&grip.position});
+            u.call(hands[i].get(),"set_localRotation","UnityEngine.Quaternion",{&grip.orientation});
+        }
+        gear.update(source,hands[0].get(),hands[1].get(),rotation,pose.gear,equipped,currentScale);
+    }
+    auto mix=[](Vec3 x,Vec3 y,float t){return Vec3{x.x+(y.x-x.x)*t,x.y+(y.y-x.y)*t,x.z+(y.z-x.z)*t};};
+    float crown=-std::numeric_limits<float>::infinity();
     for(size_t i=0;i<n;i++){
-        int16_t pt[3];memcpy(pt,raw+i*6,6);v[i]={pt[0]*.001f,pt[1]*.001f,pt[2]*.001f};
-        normalsOut[i]={packedNormals[i*3]/127.f,packedNormals[i*3+1]/127.f,packedNormals[i*3+2]/127.f};
+        int16_t pa[3],pb[3];memcpy(pa,a+i*6,6);memcpy(pb,b+i*6,6);
+        auto pos=mix({pa[0]*.001f,pa[1]*.001f,pa[2]*.001f},{pb[0]*.001f,pb[1]*.001f,pb[2]*.001f},fraction);
+        auto normal=mix({na[i*3]/127.f,na[i*3+1]/127.f,na[i*3+2]/127.f},
+                        {nb[i*3]/127.f,nb[i*3+1]/127.f,nb[i*3+2]/127.f},fraction);
+        if(rigged){
+            const auto& mask=model->weights[i];
+            pos=upper.deform(pos,mask,lastRig,false);
+            normal=upper.deform(normal,mask,lastRig,true);
+        }
+        v[i]=blendVertices.empty()?pos:mix(blendVertices[i],pos,cross);
+        normalsOut[i]=blendNormals.empty()?normal:mix(blendNormals[i],normal,cross);
+        crown=std::max(crown,v[i].y);
+    }
+    float labelHeight=nicknameHeight(crown,scale);
+    if(std::abs(labelHeight-nameplateY)>.005f){
+        nameplateY=labelHeight;Vec3 labelOffset{0,labelHeight,0};
+        u.call(plateTransform.get(),"set_localPosition","UnityEngine.Vector3",{&labelOffset});
     }
     u.call(mesh.get(),"set_vertices","UnityEngine.Vector3[]",{vertices.get()});
     u.call(mesh.get(),"set_normals","UnityEngine.Vector3[]",{normals.get()});
-    u.call(mesh.get(),"RecalculateBounds");
+    if(lastMeshTime<clipStart)u.call(mesh.get(),"RecalculateBounds");
+    lastMeshTime=time;
 }
 }

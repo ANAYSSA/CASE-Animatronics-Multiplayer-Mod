@@ -75,3 +75,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_unity3d_player_CaseCoopLanActivity_re
 extern "C" JNIEXPORT jboolean JNICALL Java_com_unity3d_player_CaseCoopLanActivity_stationAttached(JNIEnv*, jobject) {
     return case_game_station_attached() ? JNI_TRUE : JNI_FALSE;
 }
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_unity3d_player_CaseCoopLanActivity_canSkipIntro(JNIEnv*, jobject) {
+    return case_game_can_skip_intro() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_unity3d_player_CaseCoopLanActivity_requestSkipIntro(JNIEnv*, jobject) {
+    case_game_skip_intro();
+}

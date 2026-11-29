@@ -17,9 +17,10 @@ import (
 const defaultPort = 47772
 
 type person struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Online bool   `json:"online"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Online     bool   `json:"online"`
+	Connection uint64 `json:"connection,omitempty"`
 }
 type roomInfo struct {
 	Address string `json:"address"`
@@ -30,6 +31,9 @@ type roomInfo struct {
 	Locked  bool   `json:"locked"`
 }
 type snapshot struct {
+	RoomID      string     `json:"roomId"`
+	Connection  uint64     `json:"connection"`
+	Membership  uint64     `json:"membership"`
 	Host        bool       `json:"host"`
 	Connected   bool       `json:"connected"`
 	Connecting  bool       `json:"connecting"`
@@ -45,24 +49,28 @@ type snapshot struct {
 	LatestWorld *string    `json:"latestWorld,omitempty"`
 }
 type event struct {
-	Kind   string `json:"kind"`
-	Player string `json:"player,omitempty"`
-	Data   string `json:"data,omitempty"`
+	Kind       string `json:"kind"`
+	Player     string `json:"player,omitempty"`
+	Data       string `json:"data,omitempty"`
+	Connection uint64 `json:"connection,omitempty"`
 }
 type request struct {
 	Op, Name, Room, Password, Address, Data string
+	Membership                              *uint64
 	Port                                    *int
 	Players                                 int
 	Started, Locked, Brief                  bool
 }
 type reply struct {
-	OK    bool      `json:"ok"`
-	Error string    `json:"error,omitempty"`
-	State *snapshot `json:"state,omitempty"`
+	OK      bool      `json:"ok"`
+	Error   string    `json:"error,omitempty"`
+	State   *snapshot `json:"state,omitempty"`
+	Metrics *metrics  `json:"metrics,omitempty"`
 }
 type session struct {
 	mu                                                                    sync.Mutex
-	epoch, scan                                                           uint64
+	epoch, scan, membership, worldMembership                              uint64
+	fencedWorld                                                           bool
 	scanUntil                                                             time.Time
 	closed                                                                bool
 	listener                                                              net.Listener
@@ -116,12 +124,14 @@ func (s *session) resetLocked() {
 	s.hasWorld = false
 	s.changed = true
 	s.worldEvent = false
+	s.membership, s.worldMembership = 0, 0
+	s.fencedWorld = false
 	s.events = nil
 	s.eventBytes = 0
 	s.addresses = nil
 }
 func (s *session) stateLocked(full bool) snapshot {
-	st := snapshot{Host: s.listener != nil, Connected: s.connected, Connecting: s.connecting, Started: s.started, Locked: s.locked, LocalID: s.localID, Room: s.room, Status: s.status, Port: s.port, Players: []person{}, Rooms: []roomInfo{}, Addresses: append([]string{}, s.addresses...)}
+	st := snapshot{RoomID: s.roomID, Connection: s.epoch, Membership: s.membership, Host: s.listener != nil, Connected: s.connected, Connecting: s.connecting, Started: s.started, Locked: s.locked, LocalID: s.localID, Room: s.room, Status: s.status, Port: s.port, Players: []person{}, Rooms: []roomInfo{}, Addresses: append([]string{}, s.addresses...)}
 	if full {
 		v := s.latest
 		st.LatestWorld = &v
@@ -164,11 +174,15 @@ func (s *session) next() (event, bool) {
 		s.changed = false
 		return event{Kind: "changed"}, true
 	}
-	if len(s.events) > 0 {
+	for len(s.events) > 0 {
 		e := s.events[0]
 		s.events[0] = event{}
 		s.events = s.events[1:]
 		s.eventBytes -= len(e.Data) + len(e.Player) + 32
+		seat := s.players[e.Player]
+		if !seat.Online || seat.Connection != e.Connection {
+			continue
+		}
 		return e, true
 	}
 	if s.worldEvent {
@@ -183,7 +197,7 @@ func (s *session) addInput(id, data string) bool {
 		return false
 	}
 	s.eventBytes += size
-	s.events = append(s.events, event{Kind: "command", Player: id, Data: data})
+	s.events = append(s.events, event{Kind: "command", Player: id, Connection: s.players[id].Connection, Data: data})
 	return true
 }
 func (s *session) broadcast(b []byte, except *peer) {
@@ -198,6 +212,9 @@ func (s *session) call(r request) reply {
 	defer s.mu.Unlock()
 	if s.closed {
 		return reply{Error: "Session is closed"}
+	}
+	if r.Op == "metrics" {
+		return reply{OK: true, Metrics: s.metricsLocked()}
 	}
 	err := s.operate(r)
 	if err != nil {
@@ -241,7 +258,8 @@ func (s *session) operate(r request) error {
 			s.connected = true
 			s.status = "Лобби создано"
 			s.port = listener.Addr().(*net.TCPAddr).Port
-			s.players["host"] = person{"host", name, true}
+			s.membership++
+			s.players["host"] = person{ID: "host", Name: name, Online: true, Connection: s.membership}
 			s.addresses = localAddresses()
 			go s.accept(listener, s.epoch)
 			s.advertiseLocked()
@@ -281,6 +299,14 @@ func (s *session) operate(r request) error {
 			s.changed = true
 			s.broadcast(packet(start, ""), nil)
 		}
+	case "enableMetrics":
+		if s.started && s.connected && s.listener == nil {
+			for p := range s.clients {
+				if p.id == "host" {
+					p.queue(packet(input, capabilities))
+				}
+			}
+		}
 	case "command":
 		if !s.started || !s.connected || len(r.Data) > maxInput || !utf8.ValidString(r.Data) {
 			return errors.New("Недоступная или слишком большая команда")
@@ -300,6 +326,13 @@ func (s *session) operate(r request) error {
 		if !s.started || s.listener == nil || len(r.Data) > maxWorld || !utf8.ValidString(r.Data) {
 			return errors.New("Недоступный или слишком большой снимок мира")
 		}
+		// The game sampled online seats before it calculated this world. A socket
+		// can be replaced between those operations, even within one station tick.
+		if r.Membership != nil && *r.Membership != s.membership {
+			return errors.New("Состав комнаты изменился")
+		}
+		s.fencedWorld = r.Membership != nil
+		s.worldMembership = s.membership
 		s.latest = r.Data
 		s.hasWorld = true
 		s.broadcast(packet(world, r.Data), nil)
@@ -366,7 +399,8 @@ func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
 		}
 	}
 	p.id = id
-	s.players[id] = person{id, name, true}
+	s.membership++
+	s.players[id] = person{ID: id, Name: name, Online: true, Connection: s.membership}
 	p.queue(packet(welcome, id+"\x00"+s.room+"\x00"+flag(s.locked)))
 	for _, m := range s.players {
 		p.queue(memberFrame(m))
@@ -374,7 +408,7 @@ func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
 	s.broadcast(memberFrame(s.players[id]), p)
 	if s.started {
 		p.queue(packet(start, ""))
-		if s.hasWorld {
+		if s.canReplayWorld() {
 			p.queue(packet(world, s.latest))
 		}
 	}
@@ -388,12 +422,30 @@ func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
 			return
 		}
 		s.mu.Lock()
-		valid := s.epoch == epoch && p.id == id && ((k == heartbeat && b == "") || (k == input && s.started && s.addInput(id, b)))
+		p.receiveCount(b)
+		valid := s.epoch == epoch && p.id == id
+		if valid {
+			switch {
+			case k == input && s.started && b == capabilities:
+				p.extended.Store(true)
+				p.queue(packet(capabilityAck, ""))
+				p.probe(time.Now())
+			case k == ping || k == pong:
+				valid = p.echo(k, b)
+			default:
+				valid = (k == heartbeat && b == "") || (k == input && s.started && s.addInput(id, b))
+			}
+		}
 		s.mu.Unlock()
 		if !valid {
 			return
 		}
 	}
+}
+
+// A newly connected gameplay seat needs a world calculated for its socket.
+func (s *session) canReplayWorld() bool {
+	return s.hasWorld && (!s.fencedWorld || s.worldMembership == s.membership)
 }
 func flag(v bool) string {
 	if v {
@@ -414,6 +466,7 @@ func (s *session) disconnected(p *peer, epoch uint64, reason string) {
 	if s.listener != nil {
 		if m, ok := s.players[p.id]; ok {
 			m.Online = false
+			s.membership++
 			s.players[p.id] = m
 			s.broadcast(memberFrame(m), nil)
 			s.changed = true
@@ -503,10 +556,11 @@ func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.Priv
 	s.locked = f[2] == "1"
 	s.connecting = false
 	s.connected = true
-	if s.roomID != roomID {
-		s.latest = ""
-		s.hasWorld = false
-	}
+	// A successful authenticated reconnect receives a full snapshot from this socket.
+	// Never hand a buffered event from a prior socket to a newly started scene.
+	s.latest = ""
+	s.hasWorld = false
+	s.worldEvent = false
 	s.roomID = roomID
 	s.status = "В лобби"
 	s.changed = true
@@ -519,7 +573,28 @@ func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.Priv
 			return
 		}
 		s.mu.Lock()
-		valid := s.epoch == epoch && s.receiveHostLocked(k, b)
+		p.receiveCount(b)
+		valid := s.epoch == epoch
+		if valid {
+			switch k {
+			case capabilityAck:
+				valid = s.started && b == ""
+				if valid {
+					p.extended.Store(true)
+					p.probe(time.Now())
+				}
+			case ping, pong:
+				valid = p.echo(k, b)
+			case worldDelta:
+				delta, err := decodeWorldDelta([]byte(s.latest), []byte(b))
+				valid = p.extended.Load() && s.hasWorld && err == nil && utf8.Valid(delta) && s.receiveHostLocked(world, string(delta))
+				if valid {
+					p.deltas.Add(1)
+				}
+			default:
+				valid = s.receiveHostLocked(k, b)
+			}
+		}
 		s.mu.Unlock()
 		if !valid {
 			return
@@ -542,7 +617,7 @@ func (s *session) receiveHostLocked(k byte, b string) bool {
 		if len(f) != 3 || !validID(f[0]) || !validName(f[1], 32) || !isFlag(f[2]) {
 			return false
 		}
-		s.players[f[0]] = person{f[0], f[1], f[2] == "1"}
+		s.players[f[0]] = person{ID: f[0], Name: f[1], Online: f[2] == "1"}
 		s.changed = true
 	case start:
 		if s.started || b != "" {

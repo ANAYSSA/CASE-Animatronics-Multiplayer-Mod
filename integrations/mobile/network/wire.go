@@ -15,6 +15,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -31,6 +32,10 @@ const (
 	world
 	reject
 	heartbeat
+	capabilityAck
+	worldDelta
+	ping
+	pong
 )
 const maxInput = 16 * 1024
 const maxWorld = 1024 * 1024
@@ -117,14 +122,14 @@ func readPacket(conn net.Conn, limit int) (byte, string, error) {
 		return 0, "", e
 	}
 	n := binary.BigEndian.Uint32(header[:4])
-	if n < 1 || n > uint32(limit+1) || (header[4] != world && n > maxInput+1) {
+	if n < 1 || n > uint32(limit+1) || (header[4] != world && header[4] != worldDelta && n > maxInput+1) {
 		return 0, "", badPacket
 	}
 	body := make([]byte, n-1)
 	if _, e := io.ReadFull(conn, body); e != nil {
 		return 0, "", e
 	}
-	if !utf8.Valid(body) {
+	if header[4] != worldDelta && !utf8.Valid(body) {
 		return 0, "", badPacket
 	}
 	return header[4], string(body), nil
@@ -145,15 +150,21 @@ func writePacket(conn net.Conn, buf []byte) error {
 }
 
 type peer struct {
-	conn    net.Conn
-	id      string
-	mu      sync.Mutex
-	pending [][]byte
-	latest  []byte
-	size    int
-	signal  chan struct{}
-	done    chan struct{}
-	once    sync.Once
+	conn                                                        net.Conn
+	id                                                          string
+	mu                                                          sync.Mutex
+	pending                                                     [][]byte
+	latest                                                      []byte
+	size                                                        int
+	signal                                                      chan struct{}
+	done                                                        chan struct{}
+	once                                                        sync.Once
+	extended                                                    atomic.Bool
+	rxBytes, txBytes, rxMessages, txMessages, coalesced, deltas atomic.Uint64
+	// Accessed under the owning session lock.
+	lastProbe                      time.Time
+	pingToken, lastSample, samples uint64
+	rtt, jitter                    float64
 }
 
 func newPeer(c net.Conn) *peer {
@@ -163,6 +174,9 @@ func (p *peer) close() { p.once.Do(func() { close(p.done); p.conn.Close() }) }
 func (p *peer) queue(b []byte) {
 	p.mu.Lock()
 	if b[4] == world {
+		if p.latest != nil {
+			p.coalesced.Add(1)
+		}
 		p.latest = b
 	} else {
 		if p.size+len(b) > 4*maxWorld {
@@ -194,6 +208,7 @@ func (p *peer) take() []byte {
 	return b
 }
 func (p *peer) writeLoop() {
+	var baseline []byte
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	defer p.close()
@@ -202,7 +217,7 @@ func (p *peer) writeLoop() {
 		case <-p.done:
 			return
 		case <-ticker.C:
-			if writePacket(p.conn, packet(heartbeat, "")) != nil {
+			if p.writeFrame(packet(heartbeat, "")) != nil {
 				return
 			}
 		case <-p.signal:
@@ -212,7 +227,15 @@ func (p *peer) writeLoop() {
 			if b == nil {
 				break
 			}
-			if writePacket(p.conn, b) != nil {
+			if b[4] == world && p.extended.Load() {
+				current := b[5:]
+				if delta := encodeWorldDelta(baseline, current); delta != nil {
+					b = deltaPacket(delta)
+					p.deltas.Add(1)
+				}
+				baseline = current
+			}
+			if p.writeFrame(b) != nil {
 				return
 			}
 		}

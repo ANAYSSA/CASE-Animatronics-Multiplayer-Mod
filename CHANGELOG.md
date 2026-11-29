@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0-alpha.2 — Mobile co-op (RC9)
+
+- Separate presentation frames from LAN updates. Buffer timestamped remote movement and blend seven detective clips, including crouch, interaction, fall and recovery.
+- Negotiate differential snapshots on compatible connections and deliver the initial full station state when joining. Identify each hosted investigation across reconnects.
+- Track player life generations and host-confirmed interactions. Add station diagnostics for story state, enemies and world differences alongside frame time, message, traffic and latency measurements.
+- Add a host control for skipping the opening. Track the transition into playable first-person control on both platforms in the [device report](docs/mobile-candidate.md).
+- Capture each detective’s original flashlight switch, intensity and aim with their tablet state. Attach the shared gear to animated palms. The tablet camera feed and lock keypad stay on the device using them.
+- Carry original station sound events in host snapshots. Place footsteps, gear, doors and witness audio at their world positions and compute attenuation, obstructions and room reflections at the listener.
+- Stage Android 1.69 (105) and iOS 1.0.4 (14) under the existing co-op application identities.
+- Restore the Wolf's original victim camera and attack animation before the respawn prompt. An Android host and an iPhone guest each saw the attack on their own screen and regained movement after respawning.
+
 ## 0.2.0-alpha.1
 
 - Run LAN co-op in the police station on Android build 104 and iOS build 13 using local builders for the supplied game packages.

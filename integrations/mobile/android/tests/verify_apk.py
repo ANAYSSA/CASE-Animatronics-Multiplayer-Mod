@@ -50,7 +50,9 @@ def verify(xapk,apk,build_tools):
             path='assets/casecoop/'+e['path']
             assert file_hash(result,path)==e['sha256'] and result.getinfo(path).file_size==e['size']
     badging=subprocess.check_output([str(build_tools/'aapt'),'dump','badging',str(apk)],text=True)
-    assert f"package: name='{PACKAGE}'" in badging and f"launchable-activity: name='{ACTIVITY}'" in badging
+    package_line = next(line for line in badging.splitlines() if line.startswith('package:'))
+    assert f"name='{PACKAGE}'" in package_line and "versionCode='105'" in package_line and "versionName='1.69'" in package_line, 'Wrong alpha.2 app version'
+    assert f"launchable-activity: name='{ACTIVITY}'" in badging
     subprocess.run([str(build_tools/'apksigner'),'verify','--min-sdk-version','22',str(apk)],check=True)
     subprocess.run([str(build_tools/'zipalign'),'-c','-P','16','4',str(apk)],check=True)
     print(f'{declared} original package members byte-identical. Verified CAS settings change, launcher, both ABIs, cast assets, notices, alignment and APK signatures.')

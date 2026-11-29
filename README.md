@@ -4,7 +4,7 @@ An open-source co-op package for the original CASE: Animatronics police station.
 
 ## Mobile test builds
 
-The mobile target uses the Android 104 XAPK or iOS 13 IPA as its build input. It runs the police station in the supplied Unity player. The test apps have separate application identifiers and save directories. Public downloads contain mod code and build tools. Prepare playable copies locally from your own game packages. [Mobile build guide](integrations/mobile/README.md)
+The mobile target uses the Android 104 XAPK or iOS 13 IPA as its build input. It runs the police station in the supplied Unity player. The test apps have separate application identifiers and save directories. Open a release's **Assets** section for the files published for that version. You can also build from your own game packages. [Releases](https://github.com/ANAYSSA/CASE-Animatronics-Multiplayer-Mod/releases) · [Mobile build guide](integrations/mobile/README.md)
 
 In the original main menu, tap **Мультиплеер**. Choose a detective and nickname. One phone creates the room on Wi-Fi. The others join the listed room or enter the host's IPv4 address. Start the investigation on the host. [Test coverage](docs/testing.md)
 
@@ -26,6 +26,8 @@ Choose between two male and two female characters from the Microsoft Rocketbox A
 ## Project
 
 - [Test results and outstanding device checks](docs/testing.md)
+- [Physical phone measurements for the next mobile build](docs/mobile-candidate.md)
+- [Agent workflows and device test requirements](AGENTS.md) and [tool and license audit](docs/tooling.md)
 - [iOS build 13 archive and scene comparison](integrations/ios-game/BUILD-13.md)
 - [Build 104 disassembly findings and source integration](integrations/android-game/BUILD-104.md)
 - [Network and gameplay architecture](docs/architecture.md)

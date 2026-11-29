@@ -9,7 +9,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 python3 integrations/mobile/network/build.py --out "$CASE_NETWORK_OUTPUT" --ndk "$ANDROID_NDK_ROOT" ios-arm64 android-arm64 android-arm
 ```
 
-Cook the four packaged Rocketbox detectives with a Python environment containing Blender's `bpy` module and Pillow. The output contains meshes, textures and idle, walk and run animation clips for both versions of Unity.
+Cook the four packaged Rocketbox detectives with a Python environment containing Blender's `bpy` module and Pillow. Each mobile mesh includes its texture atlas, idle, walk and run cycles and four additional motions authored for the co-op detectives. The latter cover crouching, reaching, falling and getting up.
 
 ```sh
 python3 tools/cast/cook_mobile.py "$CASE_ASSET_OUTPUT/casecoop"
@@ -32,4 +32,4 @@ The default iOS test bundle is `io.github.anayssa.casecoop.station.dev`. For ano
 
 Connect the phones to the same Wi-Fi and open the test app on each. Allow local-network access when prompted. Open **Мультиплеер** on the game's main menu. Select a nickname and a detective. Create the room on one phone and join it on the others. The host starts the investigation. If a room is missing from discovery, join using its displayed address. Local wireless isolation on a router prevents devices from communicating even when connected to the same SSID.
 
-The mod's native gameplay and LAN sources are in [game](game) and [network](network). Game content, saved games and signing material are excluded from the public release. Hardware results and remaining checks are recorded in the [test report](../../docs/testing.md).
+The mod's native gameplay and LAN sources are in [game](game) and [network](network). The source repository and build kit exclude the original game data. The downloadable IPA requires the tester’s own iOS signing profile. Hardware results and remaining checks are recorded in the [test report](../../docs/testing.md).

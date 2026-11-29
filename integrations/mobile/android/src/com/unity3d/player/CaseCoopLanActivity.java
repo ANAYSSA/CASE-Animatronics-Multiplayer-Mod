@@ -11,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
@@ -42,6 +43,7 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
     private TextView status, summary;
     private Button start, connectionAction;
     private FrameLayout recovery;
+    private LinearLayout introActions;
     private boolean joinedPanel, lastStarted, pendingAction;
     private String lastRooms = "", lastStatus = "";
     private JSONObject latest = new JSONObject();
@@ -54,6 +56,8 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
     private native void requestRespawn();
     private native void retryLaunch();
     private native boolean stationAttached();
+    private native boolean canSkipIntro();
+    private native void requestSkipIntro();
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -116,12 +120,12 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         return out.toByteArray();
     }
 
-    @Override protected void onResume() { super.onResume(); active=true; ui.removeCallbacks(clock); ui.post(clock); }
-    @Override protected void onPause() { active=false; ui.removeCallbacks(clock); scheduled.set(0); super.onPause(); }
-    @Override protected void onDestroy() { active=false; ui.removeCallbacksAndMessages(null); hideLobby(); discovery.close(); super.onDestroy(); }
+    @Override protected void onResume() { super.onResume(); active=true; Choreographer.getInstance().removeFrameCallback(clock); Choreographer.getInstance().postFrameCallback(clock); }
+    @Override protected void onPause() { active=false; Choreographer.getInstance().removeFrameCallback(clock); scheduled.set(0); super.onPause(); }
+    @Override protected void onDestroy() { active=false; Choreographer.getInstance().removeFrameCallback(clock); ui.removeCallbacksAndMessages(null); hideLobby(); discovery.close(); super.onDestroy(); }
 
-    private final Runnable clock = new Runnable() {
-        public void run() {
+    private final Choreographer.FrameCallback clock = new Choreographer.FrameCallback() {
+        public void doFrame(long frameTimeNanos) {
             if (!active) return;
             long now=SystemClock.uptimeMillis();
             if(assetPath!=null && mUnityPlayer!=null && (scheduled.get()==0 || now-queuedAt>1200)) {
@@ -146,7 +150,7 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
                     }
                 });
             }
-            ui.postDelayed(this,50);
+            Choreographer.getInstance().postFrameCallback(this);
         }
     };
 
@@ -318,13 +322,14 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
                 if(rooms!=null && !signature.equals(lastRooms)) {
                     rooms.removeAllViews();lastRooms=signature;
                     if(found!=null)for(int i=0;i<found.length();i++){
-                        JSONObject r=found.optJSONObject(i);if(r==null||r.optBoolean("started"))continue;
-                        addButton(rooms,r.optString("name")+" · "+r.optInt("players"),() -> join(r.optString("address"),r.optInt("port",47772)));
+                        JSONObject r=found.optJSONObject(i);if(r==null)continue;
+                        addButton(rooms,r.optString("name")+" · "+r.optInt("players")+(r.optBoolean("started")?" · в игре":""),() -> join(r.optString("address"),r.optInt("port",47772)));
                     }
                 }
                 if(!pendingAction && !s.optString("status").isEmpty()&&!s.optString("status").equals(lastStatus))setStatus(s.optString("status"));
             }
         }
+        showIntroAction(connected && started && s.optBoolean("host") && !lobbyVisible && !dead && canSkipIntro());
         if (dead || lost) showRecovery(lost); else hideRecovery();
     }
 
@@ -343,6 +348,22 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
                 if(a instanceof java.net.Inet4Address && !a.isLoopbackAddress() && a.isSiteLocalAddress())return a.getHostAddress();
         } catch(java.net.SocketException ignored) {}
         return "";
+    }
+
+    private void showIntroAction(boolean visible) {
+        if (!visible) {
+            if (introActions != null && introActions.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) introActions.getParent()).removeView(introActions);
+            introActions = null;
+            return;
+        }
+        if (introActions != null) return;
+        introActions = new LinearLayout(this);
+        introActions.setOrientation(LinearLayout.VERTICAL);
+        addButton(introActions, "Пропустить", this::requestSkipIntro);
+        FrameLayout.LayoutParams placement = new FrameLayout.LayoutParams(dp(148), -2, Gravity.BOTTOM | Gravity.END);
+        placement.setMargins(dp(16), 0, dp(16), dp(12));
+        addContentView(introActions, placement);
     }
 
     private boolean recoveryLost;

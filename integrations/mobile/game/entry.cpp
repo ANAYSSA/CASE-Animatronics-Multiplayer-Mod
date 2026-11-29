@@ -148,11 +148,11 @@ void Entry::tick(double now,void(*open)()) {
     if(fired || (released && !selected)){open();if(es)u.call(es,"SetSelectedGameObject","UnityEngine.GameObject",{nullptr});}
     selected=released;
 }
-bool Entry::launch(){
+bool Entry::launch(bool fromStation){
     auto& u=unity;
     // Start a LAN session through the station loader shared by builds 13 and 104.
     // NewGameClick / LoadGameClick can open a solo save dialog or an interstitial.
-    if(!u.find(newGamePath))return false;
+    if(!fromStation && !u.find(newGamePath))return false;
     auto loader=u.game("SceneLoader");
     if(u.value<bool>(u.stat(loader,"get_IsSceneStartLoading")))return false;
     auto enter=u.method(loader,"LoadScene","System.String");

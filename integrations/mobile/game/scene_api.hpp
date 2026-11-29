@@ -50,6 +50,7 @@ struct Engine {
     void* (*class_get_field_from_name)(Class,const char*);
     Obj (*field_get_value_object)(void*,Obj);
     void (*field_set_value)(Obj,void*,void*);
+    void (*field_set_value_object)(Obj,void*,Obj);
     Obj (*array_new)(Class,uintptr_t);
     uintptr_t (*array_length)(Obj);
     uint32_t (*array_object_header_size)();

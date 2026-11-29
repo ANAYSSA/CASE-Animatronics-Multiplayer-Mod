@@ -30,6 +30,20 @@ def station(data):
         parent = transforms[n].m_Father.path_id
         return key(parent) + "/" + names[n] + f"[{children[n]}]" if parent else names[n]
 
+    # A fast-forwarded mission can destroy its own camera anchor in the same frame.
+    # The live player and interaction / eye detectors must retain this original camera.
+    player = next(n for n, t in transforms.items() if names[n] == "FPSPlayer(PC)" and not t.m_Father.path_id)
+    camera = next(transforms[p.path_id] for p in transforms[player].m_Children
+                  if names[p.path_id] == "FirstPersonCamera")
+    assert any(p.component.type.name == "Camera" for p in camera.m_GameObject.read().m_Component)
+    assert any(names[p.path_id] == "FirstPersonItemCamera" for p in camera.m_Children)
+    assert (camera.m_LocalPosition.x, camera.m_LocalPosition.y, camera.m_LocalPosition.z) == (0, 1, 0)
+    assert (camera.m_LocalRotation.x, camera.m_LocalRotation.y, camera.m_LocalRotation.z, camera.m_LocalRotation.w) == (0, 0, 0, 1)
+    capsule = next(p.component.read() for p in transforms[player].m_GameObject.read().m_Component
+                   if p.component.type.name == "CapsuleCollider")
+    assert abs(capsule.m_Radius - .5) < 1e-5 and abs(capsule.m_Height - 2.4) < 1e-5
+    assert abs(capsule.m_Center.y - .16) < 1e-5
+
     line = next(n for n in transforms if key(n) == "LineStory")
     stages = []
     for ptr in transforms[line].m_Children:

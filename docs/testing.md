@@ -1,5 +1,7 @@
 # Test results
 
+The [current mobile candidate report](mobile-candidate.md) records tests on the physical Android and iPhone, including outcomes that blocked publication. The sections below describe earlier builds.
+
 ## Mobile integration in 0.2.0-alpha.1
 
 | Check | Observed result |

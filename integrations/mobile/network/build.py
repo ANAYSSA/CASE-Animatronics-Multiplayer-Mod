@@ -31,7 +31,7 @@ def main():
             cc_name = "aarch64-linux-android24-clang" if abi=="arm64" else "armv7a-linux-androideabi24-clang"
             compilers = list(Path(args.ndk).glob(f"toolchains/llvm/prebuilt/*/bin/{cc_name}"))
             if len(compilers)!=1: parser.error(f"Cannot locate a single {cc_name} in this NDK")
-            env.update(GOOS="android",GOARCH=abi,CC=str(compilers[0].resolve().parent/cc_name))
+            env.update(GOOS="android",GOARCH=abi,CC=shlex.quote(str(compilers[0].resolve().parent/cc_name)))
             if abi=="arm":env["GOARM"]="7"
             filename = "libcasecoop_net.so"
         else:

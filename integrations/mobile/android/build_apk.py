@@ -65,8 +65,21 @@ def manifest(original):
         b[a+2:a+2+2*length]=dst.encode("utf-16-le")
         names.append(dst)
     label=names.index("CASE CoOp")
+    # Append a string so changing the mod version cannot change another attribute
+    # that shares the retail version's string-pool index.
+    version_name = "1.69"
+    encoded = version_name.encode("utf-16-le")
+    pool_data = bytearray(b[8:8+pool_size])
+    table_end = header_size + 4*n
+    pool_data[table_end:table_end] = struct.pack("<I", pool_size - strings)
+    pool_data.extend(struct.pack("<H", len(encoded)//2) + encoded + b"\0\0")
+    pool_data.extend(b"\0" * (-len(pool_data) % 4))
+    struct.pack_into("<I", pool_data, 4, len(pool_data))
+    struct.pack_into("<I", pool_data, 8, n+1)
+    struct.pack_into("<I", pool_data, 16, flags & ~1)
+    struct.pack_into("<I", pool_data, 20, strings+4)
     def string(i): return names[i] if i!=0xffffffff else None
-    body=bytearray(b[:8+pool_size])
+    body=bytearray(b[:8])+pool_data
     off=8+pool_size
     changed=set()
     while off<len(b):
@@ -86,6 +99,16 @@ def manifest(original):
             named=next((val for key,val,_ in attrs if key=="name"),None)
             retained=[]
             for key,val,a in attrs:
+                if elem=="manifest" and key=="versionName":
+                    if val!="1.68":raise ValueError("Expected original Android version name")
+                    struct.pack_into("<I",a,8,n)
+                    struct.pack_into("<I",a,16,n)
+                    changed.add(key)
+                if elem=="manifest" and key=="versionCode":
+                    if a[15]!=0x10 or struct.unpack_from("<I",a,16)[0]!=104:
+                        raise ValueError("Expected original Android version code")
+                    struct.pack_into("<I",a,16,105)
+                    changed.add(key)
                 if elem=="manifest" and key in ("requiredSplitTypes","splitTypes"):
                     changed.add(key);continue
                 if key=="label" and (elem=="application" or (elem=="activity" and named==ACTIVITY)):
@@ -99,7 +122,7 @@ def manifest(original):
             ch=ch[:start]+b"".join(retained)+ch[start+count*width:]
             struct.pack_into("<H",ch,28,len(retained));struct.pack_into("<I",ch,4,len(ch))
         body.extend(ch)
-    if changed!={"requiredSplitTypes","splitTypes","application-label","activity-label","vending"}:
+    if changed!={"requiredSplitTypes","splitTypes","application-label","activity-label","vending","versionCode","versionName"}:
         raise ValueError(f"Unexpected build-104 manifest fields: {changed}")
     struct.pack_into("<I",body,4,len(body))
     return bytes(body)

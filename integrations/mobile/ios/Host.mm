@@ -3,6 +3,8 @@
 #import <dlfcn.h>
 #import <mach-o/ldsyms.h>
 #import <os/log.h>
+#include <cstdio>
+#include <cstring>
 #include "case_game.h"
 
 @protocol CaseUnityFramework <NSObject>
@@ -24,6 +26,11 @@ static void *GameExport(const char *name) {
 static void GameLog(const char *message) {
     static os_log_t log=os_log_create("io.github.anayssa.casecoop", "station");
     os_log_with_type(log,OS_LOG_TYPE_DEFAULT,"[CASE LAN] %{public}s",message ? message : "");
+    // Unified logging truncates long strings on the device. Xcode and
+    // devicectl --console can collect a complete, parseable five-second sample.
+    if (message && std::strncmp(message, "CASE metrics ", 13) == 0) {
+        std::fprintf(stderr, "%s\n", message);
+    }
 }
 
 // Build 13's UnityAppController creates the render window during application startup.
@@ -103,7 +110,7 @@ int main(int argc, char **argv) {
             dispatch_once(&once, ^{
                 CaseGameLoop *target = [CaseGameLoop new];
                 CADisplayLink *link = [CADisplayLink displayLinkWithTarget:target selector:@selector(frame:)];
-                link.preferredFramesPerSecond = 30;
+                link.preferredFramesPerSecond = 0; // Follow the active display cadence.
                 [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
             });
         }];
