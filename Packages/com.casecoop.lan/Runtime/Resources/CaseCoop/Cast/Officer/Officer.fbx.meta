@@ -1,0 +1,124 @@
+fileFormatVersion: 2
+guid: b0170deea1ce0b85245ef6dc5b15366d
+ModelImporter:
+  serializedVersion: 21300
+  internalIDToNameTable: []
+  externalObjects:
+  - first:
+      type: UnityEngine:Material
+      assembly: UnityEngine.CoreModule
+      name: m176_body
+    second: {fileID: 2100000, guid: 91441c2a8af1c164b7857ebdad5f02a8, type: 2}
+  - first:
+      type: UnityEngine:Material
+      assembly: UnityEngine.CoreModule
+      name: m176_head
+    second: {fileID: 2100000, guid: 3c27baa74298c047633a045358982b50, type: 2}
+  materials:
+    materialImportMode: 1
+    materialName: 0
+    materialSearch: 1
+    materialLocation: 1
+  animations:
+    legacyGenerateAnimations: 4
+    bakeSimulation: 0
+    resampleCurves: 1
+    optimizeGameObjects: 0
+    animationCompression: 1
+    animationRotationError: 0.5
+    animationPositionError: 0.5
+    animationScaleError: 0.5
+    animationWrapMode: 2
+    clipAnimations:
+    - serializedVersion: 16
+      name: Idle
+      takeName: Bip01|Idle
+      firstFrame: 0
+      lastFrame: 82
+      wrapMode: 2
+      orientationOffsetY: 0
+      level: 0
+      cycleOffset: 0
+      loop: 1
+      loopTime: 1
+      loopBlend: 0
+      loopBlendOrientation: 0
+      loopBlendPositionY: 0
+      loopBlendPositionXZ: 0
+      keepOriginalOrientation: 1
+      keepOriginalPositionY: 1
+      keepOriginalPositionXZ: 1
+      maskType: 3
+      maskSource: {fileID: 0}
+      additiveReferencePoseFrame: 0
+      events: []
+      transformMask: []
+      curves: []
+    - serializedVersion: 16
+      name: Walk
+      takeName: Bip01|Walk
+      firstFrame: 0
+      lastFrame: 36
+      wrapMode: 2
+      orientationOffsetY: 0
+      level: 0
+      cycleOffset: 0
+      loop: 1
+      loopTime: 1
+      loopBlend: 0
+      loopBlendOrientation: 0
+      loopBlendPositionY: 0
+      loopBlendPositionXZ: 0
+      keepOriginalOrientation: 1
+      keepOriginalPositionY: 1
+      keepOriginalPositionXZ: 1
+      maskType: 3
+      maskSource: {fileID: 0}
+      additiveReferencePoseFrame: 0
+      events: []
+      transformMask: []
+      curves: []
+    - serializedVersion: 16
+      name: Run
+      takeName: Bip01|Run
+      firstFrame: 0
+      lastFrame: 22
+      wrapMode: 2
+      orientationOffsetY: 0
+      level: 0
+      cycleOffset: 0
+      loop: 1
+      loopTime: 1
+      loopBlend: 0
+      loopBlendOrientation: 0
+      loopBlendPositionY: 0
+      loopBlendPositionXZ: 0
+      keepOriginalOrientation: 1
+      keepOriginalPositionY: 1
+      keepOriginalPositionXZ: 1
+      maskType: 3
+      maskSource: {fileID: 0}
+      additiveReferencePoseFrame: 0
+      events: []
+      transformMask: []
+      curves: []
+    isReadable: 0
+  meshes:
+    globalScale: 1
+    meshCompression: 0
+    addColliders: 0
+    useFileUnits: 1
+    useFileScale: 1
+    bakeAxisConversion: 1
+    preserveHierarchy: 1
+    skinWeightsMode: 0
+    maxBonesPerVertex: 4
+    minBoneWeight: 0.001
+    optimizeBones: 0
+  importAnimation: 1
+  animationType: 1
+  humanoidOversampling: 1
+  avatarSetup: 0
+  userData:
+  assetBundleName:
+  assetBundleVariant:

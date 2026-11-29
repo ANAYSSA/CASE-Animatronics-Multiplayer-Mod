@@ -1,0 +1,30 @@
+<linker>
+  <assembly fullname="Assembly-CSharp" ignoreIfMissing="1">
+    <type fullname="CaseCoop104Hooks" preserve="all"/>
+    <type fullname="PlayerHandler" preserve="all"/>
+    <type fullname="FirstPersonController" preserve="all"/>
+    <type fullname="PlayerFlashlight" preserve="all"/>
+    <type fullname="LineStory" preserve="all"/>
+    <type fullname="StoryPoint" preserve="all"/>
+    <type fullname="Interactible_Door" preserve="all"/>
+    <type fullname="AIBehaviour" preserve="all"/>
+    <type fullname="Animatronic" preserve="all"/>
+    <type fullname="Cat" preserve="all"/>
+    <type fullname="Owl" preserve="all"/>
+    <type fullname="Screamer" preserve="all"/>
+    <type fullname="Scream" preserve="all"/>
+    <type fullname="Interactible_Pickup" preserve="all"/>
+    <type fullname="PickupItem" preserve="all"/>
+    <type fullname="PickupBattery" preserve="all"/>
+    <type fullname="PickupBook" preserve="all"/>
+    <type fullname="PickupFlashlight" preserve="all"/>
+    <type fullname="PickupKeyCard" preserve="all"/>
+    <type fullname="PickupLockpicks" preserve="all"/>
+    <type fullname="PickupTablet" preserve="all"/>
+    <type fullname="PlayerItemBase" preserve="all"/>
+    <type fullname="PlayerKeyHangler" preserve="all"/>
+    <type fullname="PlayerKeyHangler/PlayerKeys" preserve="all"/>
+    <type fullname="PlayerItemTablet" preserve="all"/>
+    <type fullname="PlayerItemsHandler" preserve="all"/>
+  </assembly>
+</linker>

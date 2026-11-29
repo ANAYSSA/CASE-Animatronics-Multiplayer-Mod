@@ -1,0 +1,117 @@
+[
+  {
+    "package": "com.aleson.casefiveanimatronicsfnaf-104.xapk",
+    "sha256": "4141263c1c130327b5167b44137c5cf79b24a35b88a13107dc8214386b1c94c3",
+    "architectures": [
+      "arm64-v8a",
+      "armeabi-v7a"
+    ],
+    "network_assemblies": [],
+    "game_methods": {}
+  },
+  {
+    "package": "com.dvloper.granny_93.xapk",
+    "sha256": "a2a137a4174cc83e482dda7dabd4b43ca3ea9e0bae2275a8b09602ae669c6ef8",
+    "architectures": [
+      "arm64-v8a",
+      "armeabi-v7a"
+    ],
+    "network_assemblies": [],
+    "game_methods": {}
+  },
+  {
+    "package": "com.unityuserco.escapehauntedhouseonline_155.xapk",
+    "sha256": "ed02dddc769f83645b0a3655d4b65f797247c8ba393f9b8dc30e403df30182b9",
+    "architectures": [
+      "arm64-v8a",
+      "armeabi-v7a"
+    ],
+    "network_assemblies": [
+      "Photon3Unity3D.dll",
+      "PhotonVoice.API.dll",
+      "PhotonRealtime.dll",
+      "PhotonUnityNetworking.dll",
+      "PhotonVoice.dll",
+      "PhotonUnityNetworking.Utilities.dll",
+      "PhotonVoice.PUN.dll"
+    ],
+    "game_methods": {
+      "ChatManager": [
+        "OnLeftRoom",
+        "OnPlayerEnteredRoom"
+      ],
+      "RoomInviteJoiner": [
+        "OnJoinedRoom",
+        "OnLeftRoom"
+      ],
+      "InviteFriendsLoader": [
+        "OnJoinedRoom",
+        "OnPlayerEnteredRoom"
+      ],
+      "DroppedItemNetworkSync": [
+        "OnPhotonSerializeView"
+      ],
+      "launcher": [
+        "OnConnectedToMaster",
+        "OnJoinedRoom",
+        "OnLeftRoom",
+        "OnPlayerEnteredRoom",
+        "OnRoomListUpdate"
+      ],
+      "MenuCameraManager": [
+        "OnJoinedRoom",
+        "OnLeftRoom",
+        "OnPlayerEnteredRoom"
+      ],
+      "ApplyHouseThemeMenu": [
+        "OnJoinedRoom",
+        "OnLeftRoom"
+      ],
+      "NavMeshAgentSynchronizer": [
+        "OnPhotonSerializeView"
+      ],
+      "onConnectionToLobbyFailed": [
+        "OnConnectedToMaster"
+      ],
+      "PhotonManager": [
+        "OnConnectedToMaster"
+      ],
+      "PhotonRoomsManager": [
+        "OnConnectedToMaster",
+        "OnJoinedRoom",
+        "OnLeftRoom",
+        "OnPlayerEnteredRoom",
+        "OnRoomListUpdate"
+      ],
+      "px": [
+        "OnLeftRoom"
+      ],
+      "VoiceChatManager": [
+        "OnJoinedRoom",
+        "OnLeftRoom"
+      ],
+      "PlayerPingReporter": [
+        "OnJoinedRoom",
+        "OnLeftRoom"
+      ],
+      "SyringeTransformSync": [
+        "OnPhotonSerializeView"
+      ],
+      "CurrentPhotonRegionText": [
+        "OnConnectedToMaster"
+      ],
+      "PhotonRegionChangeDetected": [
+        "OnConnectedToMaster"
+      ],
+      "playerObjectData": [
+        "OnPlayerEnteredRoom"
+      ],
+      "playerDeadBadEnding": [
+        "OnLeftRoom"
+      ],
+      "MenuLocalMicrophoneManager": [
+        "OnJoinedRoom"
+      ]
+    }
+  }
+]

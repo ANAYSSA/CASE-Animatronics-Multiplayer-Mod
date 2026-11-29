@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <DefineConstants>$(TargetSymbols)</DefineConstants>
+    <LangVersion>9.0</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Packages/com.casecoop.lan/Runtime/**/*.cs" />
+    <Reference Include="$(UnityModules)/UnityEngine*.dll" />
+    <Reference Include="$(UGuiDll)" />
+  </ItemGroup>
+</Project>

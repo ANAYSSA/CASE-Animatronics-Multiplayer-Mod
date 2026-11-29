@@ -1,0 +1,9 @@
+{
+  "name": "com.casecoop.lan",
+  "version": "0.1.0-preview.1",
+  "displayName": "CASE: Animatronics Multiplayer Mod",
+  "description": "Local co-op networking and scene adapters for integration with CASE: Animatronics.",
+  "unity": "2021.3",
+  "license": "MIT",
+  "dependencies": { "com.unity.ugui": "1.0.0" }
+}
