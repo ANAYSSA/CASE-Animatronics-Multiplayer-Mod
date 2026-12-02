@@ -82,3 +82,6 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_unity3d_player_CaseCoopLanActivit
 extern "C" JNIEXPORT void JNICALL Java_com_unity3d_player_CaseCoopLanActivity_requestSkipIntro(JNIEnv*, jobject) {
     case_game_skip_intro();
 }
+
+extern "C" JNIEXPORT void JNICALL Java_com_unity3d_player_CaseCoopLanActivity_pauseRecover(JNIEnv*,jobject){case_game_pause_recover();}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_unity3d_player_CaseCoopLanActivity_hasCheckpoint(JNIEnv*,jobject){return case_game_has_checkpoint()?JNI_TRUE:JNI_FALSE;}

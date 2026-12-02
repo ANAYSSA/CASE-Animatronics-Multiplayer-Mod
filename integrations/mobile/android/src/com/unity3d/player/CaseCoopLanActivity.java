@@ -46,6 +46,14 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
     private LinearLayout introActions;
     private boolean joinedPanel, lastStarted, pendingAction;
     private String lastRooms = "", lastStatus = "";
+    private volatile boolean stationPanel;
+    private boolean diagnosticPanel;
+    private TextView roomInfo, journal, diagnostics;
+    private LinearLayout memberRows;
+    private Button checkpoint;
+    private String memberKey="";
+    private final java.util.Map<String,TextView> memberLabels=new java.util.HashMap<>();
+    private final Bitmap[] portraits=new Bitmap[4];
     private JSONObject latest = new JSONObject();
     private RoomBrowser discovery;
     private String publishedRoom = "";
@@ -58,6 +66,8 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
     private native boolean stationAttached();
     private native boolean canSkipIntro();
     private native void requestSkipIntro();
+    private native void pauseRecover();
+    private native boolean hasCheckpoint();
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -146,7 +156,12 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
                         JSONObject r=call(object("op","state","brief",true));
                         JSONObject state=r.optJSONObject("state");
                         boolean attached=stationAttached();
-                        if(state!=null) runOnUiThread(() -> updateState(state,life==2,attached));
+                        JSONObject details=stationPanel ? call(object("op","panel")) : null;
+                        boolean available=stationPanel && hasCheckpoint();
+                        if(state!=null) runOnUiThread(() -> {
+                            updateState(state,life==2,attached);
+                            if(stationPanel && details!=null) refreshPanel(details,available);
+                        });
                     }
                 });
             }
@@ -215,7 +230,7 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
     }
 
     /** Called on the Unity thread by the actual in-game menu action. */
-    public void showLobbyFromGame() { runOnUiThread(() -> {
+    public void showLobbyFromGame() { final boolean inStation=stationAttached(); runOnUiThread(() -> {
         if (!active || isFinishing() || lobbyVisible) return;
         lobbyLayer=new FrameLayout(this); lobbyLayer.setBackgroundColor(0xcc070a08);
         lobbyLayer.setClickable(true); lobbyLayer.setFocusable(true);
@@ -225,9 +240,10 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         android.util.DisplayMetrics metrics=getResources().getDisplayMetrics();
         lobbyLayer.addView(scroll,new FrameLayout.LayoutParams(Math.min(dp(480),metrics.widthPixels-dp(24)),
             Math.min(dp(560),metrics.heightPixels-dp(16)),Gravity.CENTER));
-        lobbyVisible=true; joinedPanel=false; drawEntry();
+        lobbyVisible=true; joinedPanel=false; stationPanel=inStation;
+        if(inStation)drawSession();else drawEntry();
         addContentView(lobbyLayer,new FrameLayout.LayoutParams(-1,-1));
-        submit(object("op","discover"),false);
+        if(!inStation)submit(object("op","discover"),false);
     }); }
 
     @Override public void onBackPressed() {
@@ -237,7 +253,7 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         if(discovery!=null)discovery.stopScan();
         if (lobbyLayer!=null && lobbyLayer.getParent() instanceof android.view.ViewGroup)
             ((android.view.ViewGroup)lobbyLayer.getParent()).removeView(lobbyLayer);
-        lobbyLayer=null; lobbyVisible=false; cast=null; nick=null;
+        lobbyLayer=null; lobbyVisible=false; stationPanel=false; memberLabels.clear();cast=null;nick=null;
     }
     private void drawEntry() {
         discovery.scan();
@@ -301,7 +317,8 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         roomActive=connected || lost || s.optBoolean("connecting");
         if(started)lastStarted=true;
         if(!connected && !s.optBoolean("connecting") && s.optString("localId").isEmpty())lastStarted=false;
-        if(lobbyVisible && lobbyLayer!=null) {
+        if(stationPanel && (!connected || !started || dead))hideLobby();
+        if(lobbyVisible && lobbyLayer!=null && !stationPanel) {
             if(justStarted) hideLobby();
             else if(connected) {
                 if(!joinedPanel)drawRoom();
@@ -331,6 +348,93 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         }
         showIntroAction(connected && started && s.optBoolean("host") && !lobbyVisible && !dead && canSkipIntro());
         if (dead || lost) showRecovery(lost); else hideRecovery();
+    }
+
+    private void confirm(String question,Runnable action){
+        final String roomId=latest.optString("roomId");
+        new android.app.AlertDialog.Builder(this).setMessage(question).setNegativeButton("Отмена",null)
+            .setPositiveButton("Подтвердить",(dialog,button) -> {
+                if(stationPanel && roomId.equals(latest.optString("roomId")))action.run();
+            }).show();
+    }
+    private void drawSession(){
+        panel.removeAllViews();
+        memberKey="";memberLabels.clear();
+        section("Мультиплеер");
+        roomInfo=label("Сведения о комнате…",15,PAPER);panel.addView(roomInfo);
+        memberRows=new LinearLayout(this);memberRows.setOrientation(LinearLayout.VERTICAL);panel.addView(memberRows);
+        addButton(panel,"Вернуться в игру",this::hideLobby);
+        boolean host=latest.optBoolean("host");
+        checkpoint=addButton(panel,host?"Загрузить общую контрольную точку":"Вернуться на безопасную точку",() -> {
+            Runnable recover=() -> {mUnityPlayer.queueGLThreadEvent(this::pauseRecover);hideLobby();};
+            if(host)confirm("Вернуть всех игроков к контрольной точке?",recover);else recover.run();
+        });
+        checkpoint.setEnabled(!host);
+        addButton(panel,"Сетевая диагностика",() -> {
+            diagnosticPanel=!diagnosticPanel;
+            diagnostics.setVisibility(diagnosticPanel?View.VISIBLE:View.GONE);
+        });
+        diagnostics=label("",14,MUTED);diagnostics.setVisibility(diagnosticPanel?View.VISIBLE:View.GONE);panel.addView(diagnostics);
+        section("Журнал комнаты");journal=label("",14,MUTED);panel.addView(journal);
+        addButton(panel,"Выйти из комнаты",() -> confirm("Выйти из текущей комнаты?",() -> submit(object("op","leave"),false)));
+    }
+    private String number(JSONObject o,String key,String units){
+        return o==null||o.isNull(key)?"—":Math.round(o.optDouble(key))+units;
+    }
+    private String percent(JSONObject sample,String key) {
+        if(sample==null || sample.isNull(key))return "—";
+        return String.format(java.util.Locale.ROOT,"%.2f%%",sample.optDouble(key));
+    }
+    private void refreshPanel(JSONObject response,boolean available){
+        JSONObject v=response.optJSONObject("panel");
+        if(v==null){roomInfo.setText("Ожидаем данные ведущего…");return;}
+        boolean host=latest.optBoolean("host");
+        JSONArray members=v.optJSONArray("players");
+        int count=0;StringBuilder ids=new StringBuilder();
+        if(members==null)return;
+        for(int i=0;i<members.length();i++){
+            JSONObject person=members.optJSONObject(i);if(person==null)continue;
+            if(!"offline".equals(person.optString("status")))count++;
+            ids.append(person.optString("id")).append(':').append(person.optInt("look",-1)).append(':').append(!"offline".equals(person.optString("status"))).append(',');
+        }
+        String address=v.optString("hostAddress");if(address.isEmpty() && host)address=localAddress();
+        int sec=v.optInt("seconds");
+        roomInfo.setText(latest.optString("room")+"  ·  Игроки: "+count+"  ·  "+(sec/60)+" мин "+(sec%60)+" с\n"
+                +address+":"+v.optInt("port")+"  ·  Протокол "+v.optInt("protocol"));
+        boolean rebuild=!ids.toString().equals(memberKey);
+        if(rebuild){memberKey=ids.toString();memberRows.removeAllViews();memberLabels.clear();}
+        for(int i=0;i<members.length();i++){
+            JSONObject p=members.optJSONObject(i);if(p==null)continue;
+            String id=p.optString("id"),name=p.optString("name"),status=p.optString("status");
+            if(rebuild){
+                LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);memberRows.addView(row);
+                int look=p.optInt("look",-1);
+                if(look>=0&&look<4){
+                    if(portraits[look]==null)try(InputStream im=getAssets().open("case-menu/portrait-"+look+".png")){portraits[look]=BitmapFactory.decodeStream(im);}catch(IOException ignored){}
+                    ImageView avatar=new ImageView(this);avatar.setImageBitmap(portraits[look]);avatar.setContentDescription(CAST[look]);
+                    row.addView(avatar,new LinearLayout.LayoutParams(dp(44),dp(44)));
+                }
+                TextView text=label("",14,PAPER);text.setPadding(dp(7),dp(4),0,dp(4));row.addView(text,new LinearLayout.LayoutParams(0,-2,1));memberLabels.put(id,text);
+                if(host&&!p.optBoolean("host")&&!"offline".equals(status)){
+                    Button kick=addButton(row,"Исключить",() -> confirm("Исключить "+name+" из комнаты?",() -> submit(object("op","kick","player",id),false)));
+                    kick.setLayoutParams(new LinearLayout.LayoutParams(dp(100),dp(42)));
+                }
+            }
+            String st="offline".equals(status)?"Вне сети":"dead".equals(status)?"Погиб":"respawning".equals(status)?"Возрождается":"joining".equals(status)?"Входит":"Жив";
+            TextView text=memberLabels.get(id);
+            String quality=p.isNull("pingMs")?"":p.optDouble("pingMs")<100?" · хорошая связь":p.optDouble("pingMs")<220?" · средняя связь":" · высокая задержка";
+            if(text!=null)text.setText(name+(p.optBoolean("host")?" · ведущий":"")+(id.equals(latest.optString("localId"))?" · вы":"")+"\n"+st+" · смертей "+p.optInt("deaths")+" · "+number(p,"pingMs"," мс")+quality+(p.isNull("udpProbeLossPercent")?"":" · потери проб UDP "+percent(p,"udpProbeLossPercent"))+(p.isNull("tcpRetryPercent")?"":" · повторы TCP "+percent(p,"tcpRetryPercent")));
+        }
+        checkpoint.setEnabled(!host||available);
+        JSONObject m=response.optJSONObject("metrics");
+        String ping=m!=null&&m.optInt("rttSamples")>0?number(m,"rttMs"," мс"):"—";
+        String jitter=m!=null&&m.optInt("rttSamples")>0?number(m,"rttJitterMs"," мс"):"—";
+        diagnostics.setText("FPS "+number(response,"fps","")+" · Тики "+number(response,"tickHz"," Гц")+"\nPing "+ping+" · Jitter "+jitter+"\nПотери проб UDP: "+percent(m,"udpProbeLossPercent")+" (ответов "+number(m,"udpReplies","")+" из "+number(m,"udpProbes","")+")\nПовторно отправлено TCP: "+percent(m,"tcpRetryPercent")+" ("+number(m,"tcpRetransmissions","")+" сегм.)"+"\nРасхождения целей: "+v.optInt("objectiveDifferences")+" · объектов на этом клиенте: "+number(response,"localWorldDifferences",""));
+        JSONArray events=v.optJSONArray("events");StringBuilder lines=new StringBuilder();
+        if(events!=null)for(int i=events.length()-1;i>=0;i--){
+            JSONObject e=events.optJSONObject(i);if(e!=null){int t=e.optInt("seconds"); if(lines.length()>0)lines.append('\n');lines.append(String.format(java.util.Locale.ROOT,"%d:%02d  %s",t/60,t%60,e.optString("text")));}
+        }
+        journal.setText(lines.toString());
     }
 
     private String localAddress() {
@@ -372,9 +476,10 @@ public final class CaseCoopLanActivity extends UnityPlayerActivity {
         hideRecovery();recoveryLost=lost;
         recovery=new FrameLayout(this);
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(10),dp(6),dp(10),dp(6));box.setBackgroundColor(INK);
-        box.addView(label(lost?"Связь с хостом прервана":"Вы погибли",15,PAPER));
-        if(lost)addButton(box,"Подключиться снова",() -> submit(object("op","reconnect"),false));
-        else addButton(box,"Возродиться",() -> mUnityPlayer.queueGLThreadEvent(this::requestRespawn));
+        boolean kicked=lost && "Ведущий исключил вас из этой комнаты".equals(latest.optString("status"));
+        box.addView(label(lost?latest.optString("status","Связь с хостом прервана"):"Вы погибли",15,PAPER));
+        if(lost&&!kicked)addButton(box,"Подключиться снова",() -> submit(object("op","reconnect"),false));
+        else if(!lost)addButton(box,"Возродиться",() -> mUnityPlayer.queueGLThreadEvent(this::requestRespawn));
         if(lost)addButton(box,"Покинуть комнату",() -> submit(object("op","leave"),false));
         recovery.addView(box,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         addContentView(recovery,new FrameLayout.LayoutParams(-1,-1));

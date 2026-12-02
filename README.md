@@ -8,6 +8,10 @@ The mobile target uses the Android 104 XAPK or iOS 13 IPA as its build input. It
 
 In the original main menu, tap **Мультиплеер**. Choose a detective and nickname. One phone creates the room on Wi-Fi. The others join the listed room or enter the host's IPv4 address. Start the investigation on the host. [Test coverage](docs/testing.md)
 
+### Four-player test update
+
+In the station, open **Pause → Мультиплеер** to see who is in the room, inspect connection measurements or return to a checkpoint. A guest can return individually. The host can confirm a rollback for everyone. The original keypad stays on the screen of the detective entering the code. Everyone in the room should install this release. Guest-operated doors, shared checkpoint restores and cover reservations require matching builds. [Four-player test results](docs/four-player-testing.md)
+
 ## Unity project integration
 
 The earlier C# package is also available for developers with an editable Unity project. In Unity's Package Manager select **Add package from disk** and choose `Packages/com.casecoop.lan/package.json`. Run the source integration tool against a backup of the matching game project to preview its edits.

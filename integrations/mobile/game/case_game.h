@@ -12,6 +12,8 @@ void case_game_respawn(void);
 int case_game_can_skip_intro(void);
 void case_game_skip_intro(void);
 void case_game_retry_launch(void);
+void case_game_pause_recover(void);
+int case_game_has_checkpoint(void);
 int case_game_station_attached(void);
 int case_game_needs_respawn(void);
 #ifdef __cplusplus

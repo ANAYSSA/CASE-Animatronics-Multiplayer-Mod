@@ -67,7 +67,7 @@ def manifest(original):
     label=names.index("CASE CoOp")
     # Append a string so changing the mod version cannot change another attribute
     # that shares the retail version's string-pool index.
-    version_name = "1.69"
+    version_name = "1.71"
     encoded = version_name.encode("utf-16-le")
     pool_data = bytearray(b[8:8+pool_size])
     table_end = header_size + 4*n
@@ -107,7 +107,7 @@ def manifest(original):
                 if elem=="manifest" and key=="versionCode":
                     if a[15]!=0x10 or struct.unpack_from("<I",a,16)[0]!=104:
                         raise ValueError("Expected original Android version code")
-                    struct.pack_into("<I",a,16,105)
+                    struct.pack_into("<I",a,16,107)
                     changed.add(key)
                 if elem=="manifest" and key in ("requiredSplitTypes","splitTypes"):
                     changed.add(key);continue
@@ -173,7 +173,7 @@ def compile_native(tmp,args,abi):
     transport=args.network/network/"libcasecoop_net.so"
     if not transport.is_file():raise ValueError(f"Missing {transport}")
     output=d/"libcasecoop_android.so"
-    run(compiler,"-std=c++17","-O2","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-fPIC","-shared","-static-libstdc++",
+    run(compiler,"-std=c++17","-O2",f"-ffile-prefix-map={game}=game",f"-ffile-prefix-map={PROJECT}=case-coop","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-fPIC","-shared","-static-libstdc++",
         "-Wl,--gc-sections","-Wl,--no-undefined","-Wl,-z,max-page-size=16384","-Wl,-soname,libcasecoop_android.so",
         "-I"+str(game),"-I"+str(net),ROOT/"case_android.cpp",*sources,"-L"+str(transport.parent),"-lcasecoop_net","-llog","-ldl","-o",output)
     run(bins[0]/"llvm-strip","--strip-unneeded",output)
@@ -202,6 +202,8 @@ def menu_skin(base):
             if (rect.x,rect.y,rect.width,rect.height)!=(0,0,*image.size):raise ValueError("Unexpected build-104 menu texture rectangle")
             b=io.BytesIO();image.save(b,format="PNG");result[textures[v.m_Name]]=b.getvalue()
     if set(result)!={"menu.ttf","menu.png","action.png"}:raise ValueError("Stock menu art or font missing")
+    for i in range(4):
+        result[f"portrait-{i}.png"]=(ROOT.parent/"portraits"/f"{i}.png").read_bytes()
     return result
 
 def bundled_game(xapk,tmp,merged,dex,libs,assets):

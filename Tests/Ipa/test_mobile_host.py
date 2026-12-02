@@ -39,8 +39,8 @@ class TestMobileHost(unittest.TestCase):
                 build.copy_game(source, output, build.APP_ID)
             manifest = plistlib.loads((output / 'Info.plist').read_bytes())
             self.assertEqual((manifest['CFBundleIdentifier'], manifest['CFBundleExecutable']), (build.APP_ID, 'CaseCoopHost'))
-            self.assertEqual(manifest['CFBundleShortVersionString'], '1.0.4')
-            self.assertEqual(manifest['CFBundleVersion'], '14')
+            self.assertEqual(manifest['CFBundleShortVersionString'], '1.0.6')
+            self.assertEqual(manifest['CFBundleVersion'], '16')
             config = manifest['UIApplicationSceneManifest']['UISceneConfigurations']['UIWindowSceneSessionRoleApplication'][0]
             self.assertEqual(config['UISceneDelegateClassName'], 'CaseStationScene')
             self.assertEqual(manifest['NSBonjourServices'], ['_other._tcp', '_casecoop._tcp'])

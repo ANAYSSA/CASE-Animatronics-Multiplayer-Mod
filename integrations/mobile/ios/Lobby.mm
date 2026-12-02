@@ -12,7 +12,7 @@ extern "C" void CaseRoomStopScan(void);
 extern "C" int CaseRoomRead(char *, int);
 
 typedef NS_ENUM(NSInteger, CasePage) {
-    Hidden, Home, Name, Character, Create, Find, Address, Password, Waiting, Room, Disconnected, Respawn
+    Hidden, Home, Name, Character, Create, Find, Address, Password, Waiting, Room, Disconnected, Respawn, Session
 };
 
 static constexpr bool CloseOnGameUpdate(bool alreadyPlaying, CasePage page) {
@@ -66,6 +66,12 @@ static UIWindow *GameWindow(void) {
     BOOL wasPlaying, browsing;
     CFTimeInterval nextPoll, stopBrowse;
     NSInteger appearance;
+    UILabel *roomInfo, *diagnostics, *journal;
+    UIButton *checkpoint;
+    UIStackView *memberRows;
+    NSMutableDictionary<NSString *,UILabel *> *memberLabels;
+    NSString *playerKey;
+    BOOL diagnosticPanel;
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -117,7 +123,7 @@ static UIWindow *GameWindow(void) {
 - (void)open {
     if (page != Hidden) return;
     state = Request(@{@"op":@"state", @"brief":@YES})[@"state"] ?: @{};
-    [self show:[state[@"connected"] boolValue] ? Room : Home];
+    [self show:[state[@"started"] boolValue] && case_game_station_attached() ? Session : [state[@"connected"] boolValue] ? Room : Home];
 }
 - (void)label:(NSString *)text {
     UILabel *label = [UILabel new]; label.text = text; label.textColor = UIColor.whiteColor;
@@ -177,6 +183,111 @@ static UIWindow *GameWindow(void) {
     [f.heightAnchor constraintEqualToConstant:41].active=YES; [list addArrangedSubview:f];
     return f;
 }
+- (UILabel *)sessionLabelIn:(UIStackView *)stack {
+    UILabel *v=[UILabel new];v.numberOfLines=0;v.textColor=UIColor.whiteColor;v.font=[self font:15];
+    [stack addArrangedSubview:v];return v;
+}
+- (void)confirm:(NSString *)message action:(void (^)(void))action {
+    NSString *roomID=state[@"roomId"];
+    UIViewController *vc=GameWindow().rootViewController;
+    while(vc.presentedViewController)vc=vc.presentedViewController;
+    UIAlertController *confirm=[UIAlertController alertControllerWithTitle:message message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Подтвердить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        if(page==Session && [roomID isEqual:state[@"roomId"]])action();
+    }]];
+    [vc presentViewController:confirm animated:YES completion:nil];
+}
+- (void)sessionControls {
+    playerKey=nil;memberLabels=[NSMutableDictionary dictionary];
+    roomInfo=[self sessionLabelIn:list];
+    roomInfo.text=@"Ожидаем данные ведущего…";
+    memberRows=[UIStackView new];memberRows.axis=UILayoutConstraintAxisVertical;memberRows.spacing=5;
+    [list addArrangedSubview:memberRows];
+    [self button:@"Вернуться в игру" accent:YES action:^{[self close];}];
+    BOOL host=[state[@"host"] boolValue];
+    checkpoint=[self button:host?@"Загрузить общую контрольную точку":@"Вернуться на безопасную точку" accent:NO action:^{
+        void (^recover)(void)=^{case_game_pause_recover();[self close];};
+        if(host)[self confirm:@"Вернуть всех игроков к контрольной точке?" action:recover];else recover();
+    }];
+    checkpoint.enabled=!host||case_game_has_checkpoint();checkpoint.alpha=checkpoint.enabled?1:.45;
+    [self button:@"Сетевая диагностика" accent:NO action:^{diagnosticPanel=!diagnosticPanel;diagnostics.hidden=!diagnosticPanel;}];
+    diagnostics=[self sessionLabelIn:list];diagnostics.hidden=!diagnosticPanel;
+    [self label:@"Журнал комнаты"];journal=[self sessionLabelIn:list];
+    [self button:@"Выйти из комнаты" accent:NO action:^{[self confirm:@"Выйти из текущей комнаты?" action:^{[self back];}];}];
+    [self refreshSession];
+}
+static NSString *PanelNumber(id n,NSString *unit) {
+    return [n isKindOfClass:NSNumber.class]?[NSString stringWithFormat:@"%.0f%@",[n doubleValue],unit]:@"—";
+}
+static NSString *PanelPercent(NSDictionary *sample, NSString *key) {
+    NSNumber *n=sample[key];
+    return [n isKindOfClass:NSNumber.class]?[NSString stringWithFormat:@"%.2f%%",n.doubleValue]:@"—";
+}
+- (void)refreshSession {
+    NSDictionary *response=Request(@{@"op":@"panel"});
+    NSDictionary *v=response[@"panel"];
+    if(![v isKindOfClass:NSDictionary.class])return;
+    NSArray *rows=v[@"players"];
+    BOOL host=[state[@"host"] boolValue];NSInteger count=0;
+    NSMutableString *key=[NSMutableString string];
+    for(NSDictionary *p in rows){
+        BOOL online=![p[@"status"] isEqual:@"offline"];if(online)count++;
+        [key appendFormat:@"%@|%@|%d,",p[@"id"],p[@"look"],online];
+    }
+    NSInteger sec=[v[@"seconds"] integerValue];
+    NSString *roomAddress=v[@"hostAddress"];
+    if(!roomAddress.length && host)roomAddress=CaseRoomAddresses().firstObject;
+    roomInfo.text=[NSString stringWithFormat:@"%@  ·  Игроки: %ld  ·  %ld мин %ld с\n%@:%@  ·  Протокол %@",state[@"room"],(long)count,(long)(sec/60),(long)(sec%60),roomAddress?:@"—",v[@"port"],v[@"protocol"]];
+    BOOL rebuild=![key isEqual:playerKey];
+    if(rebuild){
+        playerKey=[key copy];
+        for(UIView *child in memberRows.arrangedSubviews.copy)[child removeFromSuperview];
+        [memberLabels removeAllObjects];
+    }
+    NSDictionary *states=@{@"joining":@"Входит",@"offline":@"Вне сети",@"alive":@"Жив",@"dead":@"Погиб",@"respawning":@"Возрождается"};
+    for(NSDictionary *p in rows){
+        NSString *ident=p[@"id"],*memberName=p[@"name"],*status=p[@"status"];
+        if(rebuild){
+            UIStackView *row=[UIStackView new];row.axis=UILayoutConstraintAxisHorizontal;row.alignment=UIStackViewAlignmentCenter;row.spacing=6;
+            [memberRows addArrangedSubview:row];
+            NSInteger look=[p[@"look"] integerValue];
+            if(look>=0&&look<4){
+                NSString *file=[NSString stringWithFormat:@"CaseMenu/portrait-%ld.png",(long)look];
+                UIImageView *portrait=[[UIImageView alloc] initWithImage:[UIImage imageWithContentsOfFile:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:file]]];
+                [portrait.widthAnchor constraintEqualToConstant:44].active=YES;[portrait.heightAnchor constraintEqualToConstant:44].active=YES;
+                [row addArrangedSubview:portrait];
+            }
+            UILabel *caption=[self sessionLabelIn:row];memberLabels[ident]=caption;
+            if(host&&![p[@"host"] boolValue]&&![status isEqual:@"offline"]){
+                UIButton *kick=[self styledButton:@"Исключить" accent:NO action:^{
+                    [self confirm:[NSString stringWithFormat:@"Исключить %@ из комнаты?",memberName] action:^{
+                        NSDictionary *r=Request(@{@"op":@"kick",@"player":ident});if(![r[@"ok"] boolValue])notice.text=r[@"error"];
+                    }];
+                }];
+                [kick.widthAnchor constraintEqualToConstant:95].active=YES;[kick.heightAnchor constraintEqualToConstant:36].active=YES;
+                [row addArrangedSubview:kick];
+            }
+        }
+        NSString *quality=@"";
+        if([p[@"pingMs"] isKindOfClass:NSNumber.class]){
+            double ping=[p[@"pingMs"] doubleValue];quality=ping<100?@" · хорошая связь":ping<220?@" · средняя связь":@" · высокая задержка";
+        }
+        if([p[@"udpProbeLossPercent"] isKindOfClass:NSNumber.class])quality=[quality stringByAppendingFormat:@" · потери проб UDP %@",PanelPercent(p,@"udpProbeLossPercent")];
+        if([p[@"tcpRetryPercent"] isKindOfClass:NSNumber.class])quality=[quality stringByAppendingFormat:@" · повторы TCP %@",PanelPercent(p,@"tcpRetryPercent")];
+        memberLabels[ident].text=[NSString stringWithFormat:@"%@%@%@\n%@ · смертей %@ · %@%@",memberName,[p[@"host"] boolValue]?@" · ведущий":@"",[ident isEqual:state[@"localId"]]?@" · вы":@"",states[status]?:@"Входит",p[@"deaths"],PanelNumber(p[@"pingMs"],@" мс"),quality];
+    }
+    NSDictionary *m=response[@"metrics"];
+    BOOL hasRTT=[m[@"rttSamples"] unsignedLongLongValue]>0;
+    checkpoint.enabled=!host||case_game_has_checkpoint();checkpoint.alpha=checkpoint.enabled?1:.45;
+    diagnostics.text=[NSString stringWithFormat:@"FPS %@ · Тики %@\nPing %@ · Jitter %@\nПотери проб UDP: %@ (ответов %@ из %@)\nПовторно отправлено TCP: %@ (%@ сегм.)\nРасхождения целей: %@ · объектов на этом клиенте: %@",PanelNumber(response[@"fps"],@""),PanelNumber(response[@"tickHz"],@" Гц"),PanelNumber(hasRTT?m[@"rttMs"]:nil,@" мс"),PanelNumber(hasRTT?m[@"rttJitterMs"]:nil,@" мс"),PanelPercent(m,@"udpProbeLossPercent"),PanelNumber(m[@"udpReplies"],@""),PanelNumber(m[@"udpProbes"],@""),PanelPercent(m,@"tcpRetryPercent"),PanelNumber(m[@"tcpRetransmissions"],@""),v[@"objectiveDifferences"],PanelNumber(response[@"localWorldDifferences"],@"")];
+    NSMutableArray *events=[NSMutableArray array];
+    for(NSDictionary *e in [v[@"events"] reverseObjectEnumerator]){
+        NSInteger t=[e[@"seconds"] integerValue];[events addObject:[NSString stringWithFormat:@"%ld:%02ld  %@",(long)(t/60),(long)(t%60),e[@"text"]]];
+    }
+    journal.text=[events componentsJoinedByString:@"\n"];
+}
+
 - (void)show:(CasePage)next {
     if (page == Find && next != Find && browsing) { CaseRoomStopScan(); browsing=NO; }
     UIWindow *win=GameWindow(); if (!win) return;
@@ -206,6 +317,7 @@ static UIWindow *GameWindow(void) {
     NSLayoutConstraint *w=[scroll.widthAnchor constraintEqualToConstant:455]; w.priority=UILayoutPriorityDefaultHigh; w.active=YES;
     renderKey=[self stateKey];
     switch (page) {
+        case Session: title.text=@"Мультиплеер";[self sessionControls];break;
         case Home: {
             title.text=@"Мультиплеер";
             [self button:@"Создать игру" accent:YES action:^{ [self show:Create]; }];
@@ -224,10 +336,11 @@ static UIWindow *GameWindow(void) {
         case Character: {
             title.text=@"Выбор персонажа"; NSArray *names=@[@"Оперативник",@"Сотрудница охраны",@"Инспектор",@"Следователь"];
             [self label:[@"Выбран персонаж: " stringByAppendingString:names[appearance]]];
-            for (NSInteger i=0;i<4;i++) [self button:names[i] accent:appearance==i action:^{
+            for (NSInteger i=0;i<4;i++) { [self button:names[i] accent:appearance==i action:^{
                 appearance=i; case_game_appearance((int)i);
                 [NSUserDefaults.standardUserDefaults setInteger:i forKey:@"coop.appearance"]; [self show:previous];
-            }]; break;
+            }]; }
+            break;
         }
         case Create: {
             title.text=@"Создать игру"; [self label:@"Название комнаты"];
@@ -276,13 +389,15 @@ static UIWindow *GameWindow(void) {
             [self button:@"Персонаж" accent:NO action:^{previous=Room;[self show:Character];}]; break; }
         case Disconnected: {
             title.text=@"Нет соединения"; [self label:state[@"status"] ?: @"Связь с хостом потеряна."];
-            [self button:@"Подключиться снова" accent:YES action:^{[self perform:@{@"op":@"reconnect"} next:Waiting];}]; break; }
+            if(![state[@"status"] isEqual:@"Ведущий исключил вас из этой комнаты"])
+                [self button:@"Подключиться снова" accent:YES action:^{[self perform:@{@"op":@"reconnect"} next:Waiting];}];
+            break; }
         case Respawn: {
             title.text=@"Вы погибли";
             [self button:@"Возродиться" accent:YES action:^{case_game_respawn();}]; break;
         } case Hidden: return;
     }
-    if (page!=Respawn)
+    if (page!=Respawn && page!=Session)
         [self button:page==Room || page==Disconnected ? @"Выйти из комнаты" : @"Назад" accent:NO action:^{[self back];}];
 }
 - (void)perform:(NSDictionary *)request next:(CasePage)next {
@@ -307,7 +422,7 @@ static UIWindow *GameWindow(void) {
     [self join:@{@"address":parts[0],@"port":@(port)} secret:secret.text ?: @""];
 }
 - (void)back {
-    if (page==Waiting || page==Room || page==Disconnected) {
+    if (page==Waiting || page==Room || page==Disconnected || page==Session) {
         Request(@{@"op":@"leave"}); wasPlaying=NO;
         [self show:page==Waiting && (joinFrom==Address || joinFrom==Password) ? joinFrom : Home];
     } else if (page==Character) [self show:previous];
@@ -355,6 +470,7 @@ static UIWindow *GameWindow(void) {
         wasPlaying=YES;
         if (case_game_needs_respawn()) { if (page!=Respawn) [self show:Respawn]; }
         else if (closePage) [self close];
+        else if(page==Session)[self refreshSession];
         else if (page==Room && ![renderKey isEqual:[self stateKey]]) [self show:Room];
         return;
     }

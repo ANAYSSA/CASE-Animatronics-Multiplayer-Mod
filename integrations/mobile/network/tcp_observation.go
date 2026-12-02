@@ -7,9 +7,13 @@ package main
 #include <stddef.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#ifdef __APPLE__
 #include <netinet/tcp.h>
+#else
+#include <linux/tcp.h>
+#endif
 
-static int case_tcp_retransmissions(int fd, uint64_t *value) {
+static int case_tcp_counters(int fd, uint64_t *retry, uint64_t *sent) {
 #ifdef __APPLE__
     struct tcp_connection_info info = {0};
     const int option = TCP_CONNECTION_INFO;
@@ -24,30 +28,33 @@ static int case_tcp_retransmissions(int fd, uint64_t *value) {
     socklen_t size = sizeof(info);
     if (getsockopt(fd, IPPROTO_TCP, option, &info, &size) != 0 || size < required) return 0;
 #ifdef __APPLE__
-    *value = info.tcpi_txretransmitpackets;
+    *retry = info.tcpi_txretransmitpackets;
+    *sent = info.tcpi_txpackets;
 #else
-    *value = info.tcpi_total_retrans;
+    *retry = info.tcpi_total_retrans;
+    if (size < offsetof(struct tcp_info, tcpi_segs_out) + sizeof(info.tcpi_segs_out)) return 1;
+    *sent = info.tcpi_segs_out;
 #endif
-    return 1;
+    return 2;
 }
 */
 import "C"
 
 import "net"
 
-func tcpRetransmissions(conn net.Conn) (uint64, bool) {
+func tcpCounters(conn net.Conn) (socketTCP, bool) {
 	tcp, ok := conn.(*net.TCPConn)
 	if !ok {
-		return 0, false
+		return socketTCP{}, false
 	}
 	raw, err := tcp.SyscallConn()
 	if err != nil {
-		return 0, false
+		return socketTCP{}, false
 	}
-	var value C.uint64_t
-	var available bool
+	var retry, sent C.uint64_t
+	var fields C.int
 	err = raw.Control(func(fd uintptr) {
-		available = C.case_tcp_retransmissions(C.int(fd), &value) != 0
+		fields = C.case_tcp_counters(C.int(fd), &retry, &sent)
 	})
-	return uint64(value), err == nil && available
+	return socketTCP{retries: uint64(retry), sent: uint64(sent), hasSent: fields == 2}, err == nil && fields != 0
 }

@@ -88,8 +88,8 @@ def copy_game(ipa, app, identifier):
         if hashlib.sha256((app / member).read_bytes()).hexdigest() != expected:
             raise ValueError("Unrecognized build-13 resource: " + member)
     plist.update(CFBundleIdentifier=identifier, CFBundleExecutable="CaseCoopHost", CFBundleName="CASECoop",
-                 CFBundleDisplayName="CASE Co-op", CFBundleShortVersionString="1.0.4",
-                 CFBundleVersion="14", MinimumOSVersion="15.0",
+                 CFBundleDisplayName="CASE Co-op", CFBundleShortVersionString="1.0.6",
+                 CFBundleVersion="16", MinimumOSVersion="15.0",
                  NSLocalNetworkUsageDescription="Найдите друзей и играйте вместе в CASE по локальной сети.")
     services = list(plist.get("NSBonjourServices", []))
     if "_casecoop._tcp" not in services:
@@ -125,6 +125,8 @@ def bind_local_menu(app):
             image.save(output / textures[value.m_Name])
     if {p.name for p in output.iterdir()} != {"menu.ttf", "menu.png", "action.png"}:
         raise ValueError("The expected local menu artwork or font is missing")
+    for i in range(4):
+        shutil.copyfile(MOBILE / "portraits" / f"{i}.png", output / f"portrait-{i}.png")
 
 
 def compile_host(app, library, env):
@@ -134,12 +136,13 @@ def compile_host(app, library, env):
     if not sources or not library.is_file():
         raise ValueError("The native gameplay sources and ARM64 network archive are required")
     run([compiler, "-isysroot", sdk, "-target", "arm64-apple-ios15.0", "-std=c++17", "-Os", "-fobjc-arc",
+         f"-ffile-prefix-map={ROOT}=case-coop",
          "-I" + str(MOBILE / "game"), "-I" + str(MOBILE / "network"),
          HERE / "Host.mm", HERE / "Lobby.mm", HERE / "LanAddresses.mm",
          ROOT / "Packages/com.casecoop.lan/Plugins/iOS/CaseDiscovery.mm", *sources, library,
          "-framework", "UIKit", "-framework", "QuartzCore", "-framework", "Foundation", "-framework", "CoreText",
          "-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "SystemConfiguration",
-         "-lresolv", "-Wl,-rpath,@executable_path/Frameworks", "-Wl,-dead_strip", "-o", app / "CaseCoopHost"], env=env)
+         "-lresolv", "-Wl,-rpath,@executable_path/Frameworks", "-Wl,-dead_strip", "-Wl,-S", "-o", app / "CaseCoopHost"], env=env)
 
 
 def sign_for_development(app, profile, identity, identifier, env):

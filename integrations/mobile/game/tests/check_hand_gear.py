@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 
 import UnityPy
+from UnityPy.helpers.MeshHelper import MeshHandler
 
 import check_station_members as members
 from check_station_story import bundle
@@ -15,7 +16,7 @@ BINDINGS = {
     "Shaders.FlashLightParams": "SourceLight SetFlashLight/0 UnsetFlashLight/0",
     "PlayerFlashlight": "Spot GlowMesh IsActive/0",
     "UnityEngine.Light": "get_cookie/0 get_intensity/0 set_intensity/1 get_spotAngle/0 get_range/0",
-    "UnityEngine.Transform": "Find/1 TransformPoint/1 get_parent/0 get_position/0 get_rotation/0 get_lossyScale/0 get_childCount/0",
+    "UnityEngine.Transform": "Find/1 TransformPoint/1 get_parent/0 get_position/0 get_rotation/0 set_rotation/1 get_forward/0 get_lossyScale/0 get_childCount/0",
     "UnityEngine.GameObject": "GetComponentsInternal/6 get_activeSelf/0 get_activeInHierarchy/0 set_layer/1",
     "UnityEngine.Camera": "get_main/0 get_pixelRect/0 WorldToScreenPoint/1",
     "UnityEngine.Screen": "get_width/0 get_height/0",
@@ -121,6 +122,31 @@ def verify(path):
             mesh(mobile,"lambert2",texture="",luminance=0)
             mesh(high,"Flashlight",local_extents=(.024537,.088355,.024383),texture="Atlas_Props_2",luminance=1)
             t = child(child(hand,"mem_Flashlight_Prefab"),"Spotlight")
+            # Prove which end is the lens using the authored vertices, and compare
+            # its axis with the actual spotlight across all ancestor transforms.
+            body = parts(high)["MeshFilter"].read().m_Mesh.read()
+            geometry = MeshHandler(body)
+            geometry.process()
+            vertices = geometry.m_Vertices
+            lo = min(v[1] for v in vertices)
+            hi = max(v[1] for v in vertices)
+            front = max(math.hypot(x,z) for x,y,z in vertices if y < lo+.0005)
+            base = max(math.hypot(x,z) for x,y,z in vertices if y > hi-.0005)
+            assert front > 1.4 * base
+            def direction(transform, axis):
+                v = axis
+                def cross(a,b):
+                    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+                while True:
+                    rot, scale = transform.m_LocalRotation, transform.m_LocalScale
+                    q = (rot.x, rot.y, rot.z)
+                    v = tuple(a*b for a,b in zip(v,(scale.x,scale.y,scale.z)))
+                    twice = tuple(2*a for a in cross(q,v))
+                    v = tuple(a+rot.w*b+c for a,b,c in zip(v,twice,cross(q,twice)))
+                    if not transform.m_Father.path_id:
+                        return tuple(a/math.hypot(*v) for a in v)
+                    transform = xforms[transform.m_Father.path_id]
+            assert sum(a*b for a,b in zip(direction(high,(0,-1,0)),direction(t,(0,0,1)))) > .98
             assert not t.m_Children
             p = parts(t)
             assert set(p) == {"Transform","Light","PlayerFlashlight","FlashLightParams","AudioSource"}

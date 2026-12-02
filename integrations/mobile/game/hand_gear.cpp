@@ -123,7 +123,7 @@ void GearSource::clearRig(){
     if(unity.loaded)unity.destroy(templateRoot.get());templateRoot.reset();
     for(auto& part:parts)part.object.reset();
     item.reset();flashlight.reset();spot.reset();shaderLight.reset();torchRenderer.reset();tabletRenderer.reset();
-    hasLens=false;++generation;
+    hasLens=false;beamFromView={};++generation;
 }
 void GearSource::clear(){clearRig();player.reset();retry={};}
 void GearSource::attach(Obj originalPlayerGo){
@@ -173,6 +173,9 @@ bool GearSource::bind(){
         parts[i].grip=gearpose::relative(i==tablet?*leftGrip:*rightGrip,position(t),
                            u.value<Quat>(u.call(t,"get_rotation")),u.value<Vec3>(u.call(t,"get_lossyScale")));
     }
+    auto view=u.value<Quat>(u.call(u.transform(cam),"get_rotation"));
+    auto originalAim=u.value<Quat>(u.call(u.transform(light),"get_rotation"));
+    beamFromView=rig::multiply(gearpose::inverseRotation(view),originalAim);
     item.reset(tabletItem);flashlight.reset(controller);spot.reset(light);
     auto params=u.component(u.go(light),u.cls("Assembly-CSharp.dll","Shaders","FlashLightParams"));
     // SetFlashLight resolves its own SourceLight on its first activation.
@@ -214,7 +217,7 @@ RemoteGear::~RemoteGear(){clear();}
 void RemoteGear::clear(){
     surface.clear();
     for(auto& ref:objects){if(unity.loaded)unity.destroy(ref.get());ref.reset();}
-    light.reset();raisedScreen.reset();loweredScreen.reset();raised=-1;shown.fill(-1);brightness=-1;
+    light.reset();torchTransform.reset();raisedScreen.reset();loweredScreen.reset();raised=-1;shown.fill(-1);brightness=-1;
 }
 bool RemoteGear::prepare(GearSource& source,Obj left,Obj right){
     auto& u=unity;bool complete=true;
@@ -234,6 +237,7 @@ bool RemoteGear::prepare(GearSource& source,Obj left,Obj right){
             loweredScreen.reset(u.go(child(t,"display_disable")));
         }
         if(i==GearSource::beam)light.reset(component);
+        if(i==GearSource::torch)torchTransform.reset(u.transform(copy));
         // The donated template can come from an inactive item.
         bool enabled=true;u.call(component,"set_enabled","System.Boolean",{&enabled});
     }
@@ -271,8 +275,14 @@ void RemoteGear::update(GearSource& source,Obj left,Obj right,Quat look,const Ge
         u.active(raisedScreen.get(),raise);u.active(loweredScreen.get(),!raise);
         raised=int(raise);
     }
+    auto aim=gear.hasBeamAim?gear.beamRotation:look;
+    if(visible&&gear.torchHeld&&torchTransform.id&&source.parts[GearSource::beam].object.id){
+        auto bodyAim=gear.torchOn?aim:rig::multiply(look,source.beamFromView);
+        auto body=gearpose::aimedBody(bodyAim,source.parts[GearSource::beam].grip.rotation,
+                                     source.parts[GearSource::torch].grip.rotation);
+        u.call(torchTransform.get(),"set_rotation","UnityEngine.Quaternion",{&body});
+    }
     if(lightOn&&light.id){
-        auto aim=gear.hasBeamAim?gear.beamRotation:look;
         u.call(u.transform(light.get()),"set_rotation","UnityEngine.Quaternion",{&aim});
         if(surfacePass)surface.update(light.get(),aim,gear.torchIntensity);
         if(brightness!=gear.torchIntensity){
@@ -286,6 +296,21 @@ nlohmann::json RemoteGear::diagnostics()const{
     // PlayerItemBase.ChangeMeshSize replaces culling bounds at runtime.
     auto physicalTorch=measureProp(objects[GearSource::torch].get(),cam,{0,0,0},{.024537f,.088355f,.024383f});
     auto physicalTablet=measureProp(objects[GearSource::tablet].get(),cam,{0,0,0},{.00250908f,.001566407f,.000143457f});
+    if(l&&torchTransform.id&&!physicalTorch.is_null()){
+        Vec3 rim{0,-.088355f,0},end{0,.088355f,0};
+        auto tip=u.value<Vec3>(u.call(torchTransform.get(),"TransformPoint","UnityEngine.Vector3",{&rim}));
+        auto tail=u.value<Vec3>(u.call(torchTransform.get(),"TransformPoint","UnityEngine.Vector3",{&end}));
+        auto axis=rig::sub(tip,tail);
+        auto optical=u.value<Vec3>(u.call(u.transform(l),"get_forward"));
+        float span=gearpose::length(axis);
+        if(span>.0001f)
+            physicalTorch["beamCosine"]=(axis.x*optical.x+axis.y*optical.y+axis.z*optical.z)/span;
+        if(cam){
+            auto a=u.value<Vec3>(u.call(cam,"WorldToScreenPoint","UnityEngine.Vector3",{&tip}));
+            auto b=u.value<Vec3>(u.call(cam,"WorldToScreenPoint","UnityEngine.Vector3",{&tail}));
+            if(a.z>0&&b.z>0)physicalTorch["axisScreen"]={a.x,a.y,b.x,b.y};
+        }
+    }
     struct Rect {float x,y,w,h;};
     const auto frame=u.value<Rect>(u.call(cam,"get_pixelRect"));
     const auto screen=u.core("Screen");

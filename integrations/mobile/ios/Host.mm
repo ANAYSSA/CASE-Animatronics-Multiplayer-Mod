@@ -3,7 +3,7 @@
 #import <dlfcn.h>
 #import <mach-o/ldsyms.h>
 #import <os/log.h>
-#include <cstdio>
+#include "ConsoleMetrics.hpp"
 #include <cstring>
 #include "case_game.h"
 
@@ -28,9 +28,7 @@ static void GameLog(const char *message) {
     os_log_with_type(log,OS_LOG_TYPE_DEFAULT,"[CASE LAN] %{public}s",message ? message : "");
     // Unified logging truncates long strings on the device. Xcode and
     // devicectl --console can collect a complete, parseable five-second sample.
-    if (message && std::strncmp(message, "CASE metrics ", 13) == 0) {
-        std::fprintf(stderr, "%s\n", message);
-    }
+    caseWriteMetrics(stderr, message);
 }
 
 // Build 13's UnityAppController creates the render window during application startup.

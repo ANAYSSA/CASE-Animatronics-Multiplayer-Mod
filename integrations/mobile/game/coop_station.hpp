@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_api.hpp"
+#include "cover_spawn.hpp"
 #include "vendor/json.hpp"
 #include <memory>
 
@@ -13,7 +14,8 @@ class CoopStation {
     bool valid();
     void clear();
     json capture();
-    void apply(const json &state, double hostStamp = 0);
+    void apply(const json &state, double hostStamp = 0, bool restoreHost = false);
+    int checkpoint_marker();
     bool sample_interaction();
     json diagnostics();
     bool using_keypad();
@@ -38,9 +40,17 @@ class CoopStation {
     Vec3 spawn();
     Quat spawn_rotation();
     bool local_dead();
-    bool respawn(Vec3 position, Quat rotation);
+    CoverPose local_cover(float feetOffset);
+    bool cover_in_reach(const CoverPose&,Vec3 actor);
+    int cover_type(const std::string&) const;
+    void leave_rejected_cover(const std::string&);
+    void present_covers(const std::map<std::string,CoverPose>&);
+    bool safe_spawn(Vec3&,Quat&);
+    void guard_local_spawn(double until);
+    bool respawn(Vec3 position, Quat rotation, bool joinFallback=true);
     void target(const std::map<std::string, Vec3> &active, const std::string &local_id,
-                const std::map<std::string, Vec3> &hiding = {});
+                const std::map<std::string, Vec3> &hiding, const std::map<std::string,std::string>& coverKeys,
+                const std::set<std::string>& protectedActors);
     std::map<std::string, std::string> take_kills();
 
   private:

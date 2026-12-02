@@ -23,6 +23,7 @@ class GearSource {
     unsigned generation{};
     GearRetry retry;
     bool hasLens{};
+    Quat beamFromView{};
     void clearRig();
     bool bind();
 public:
@@ -34,7 +35,7 @@ public:
 };
 class RemoteGear {
     std::array<Ref,GearSource::count> objects;
-    Ref light,raisedScreen,loweredScreen;
+    Ref light,torchTransform,raisedScreen,loweredScreen;
     int raised{-1};
     std::array<int,GearSource::count> shown{{-1,-1,-1,-1}};
     unsigned generation{};

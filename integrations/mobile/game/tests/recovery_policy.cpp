@@ -8,6 +8,11 @@ int main(){
     assert(!expectedPlacement({0,1,3},office,entrance));
     assert(!expectedPlacement({5000,8,3},office,entrance));
     assert(!expectedPlacement({20,-1,0},office,entrance));
+    std::vector<std::string> consumed{"", "", "Electrical"};
+    assert(resolveStory(consumed,"OpenDoor",2)==2);
+    assert(resolveStory(consumed,"Electrical",2)==3);
+    assert(resolveStory(consumed,"Other",3)==-1);
+    assert(resolveStory(consumed,"Other",99)==-1);
     StoryRecovery recover;
     assert(!recover.due(5,3,10));
     assert(recover.due(5,3,11));

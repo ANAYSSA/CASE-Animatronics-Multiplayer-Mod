@@ -41,4 +41,14 @@ int main(){
     assert(close(std::abs(rel.rotation.w),1));
     auto local=underScale({2,2,2},rel);assert(local && close(local->scale.z,1.5f) && close(local->position.x,.06f));
     assert(!underScale({0,1,1},rel));
+    // Fingers on the remote cast point forward. The retail hand wraps around
+    // a perpendicular barrel. Two independently animated grips must still aim
+    // the physical torch down the original beam when their wrist rolls differ.
+    auto beamInSourceGrip=rig::aroundX(1.23f);
+    auto bodyInSourceGrip=rig::multiply(beamInSourceGrip,rig::aroundX(-1.57f));
+    auto beamAim=rig::multiply(rig::aroundY(-2.4f),rig::aroundX(.42f));
+    auto bodyAim=aimedBody(beamAim,beamInSourceGrip,bodyInSourceGrip);
+    auto barrel=rig::Rotation(bodyAim).apply({0,-1,0});
+    auto optical=rig::Rotation(beamAim).apply({0,0,1});
+    assert(length(rig::sub(barrel,optical))<.001f);
 }

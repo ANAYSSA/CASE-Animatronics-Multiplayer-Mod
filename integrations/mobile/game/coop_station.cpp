@@ -1,9 +1,11 @@
+#include "recovery_policy.hpp"
 #include "coop_station.hpp"
 #include "station_encounter.hpp"
 #include "death_presentation.hpp"
 #include "spatial_audio.hpp"
 #include "campaign_actions.hpp"
 #include "station_policy.hpp"
+#include "door_sync.hpp"
 #include "pose_playback.hpp"
 #include <chrono>
 #include <cmath>
@@ -23,9 +25,18 @@ struct Item {
     PickupClaim claim;
     bool previousLive = false, pickupAligned = false;
     double retryPickupUntil{};
+    BreakerRequest powerRequest;
     Vec3 lastPickupPosition{};
     int previousDoor = -1, lastPhoneStory = -1;
-    Ref clue, keypad;
+    DoorAuthority doorAuthority, pressedDoor;
+    int requestedDoor{-1};
+    double lastHovered{-10};
+    std::uint64_t pendingDoorTap{};
+    Ref pickPrefab, pickPanel;
+    float pickSweetspot{},pickTolerance{},finishedPickAngle{};
+    bool hasPickChallenge{},finishedPick{};
+    Ref clue, keypad, keypadOwner, doorAnimation, interactionCollider;
+    std::string pendingDigits;
     std::vector<Ref> sounds;
     std::string soundOperator;
     int soundDoor{-1};
@@ -116,6 +127,35 @@ CapsuleShape bodyShape(Obj collider, Obj transform) {
 void setBool(Obj obj, const char *get, const char *set, bool value) {
     if (unity.alive(obj) && property(obj, get) != value)
         unity.call(obj, set, "System.Boolean", {&value});
+}
+// IsOn's setter toggles the current leaf and selects a side using the local
+// interactor. The stock animation entry point accepts two explicit DoorStates.
+Method doorPoseMethod(const char *name, unsigned count) {
+    void *it = nullptr;
+    auto type = unity.game("Interactible_Door");
+    if (!type) return nullptr;
+    while (auto method = unity.class_get_methods(type, &it)) {
+        if (strcmp(unity.method_get_name(method), name) || unity.method_get_param_count(method) != count)
+            continue;
+        auto first = unity.class_from_type(unity.method_get_param(method, 0));
+        if (first && !strcmp(unity.class_get_name(first), "DoorState") &&
+            (count == 1 || first == unity.class_from_type(unity.method_get_param(method, 1))))
+            return method;
+    }
+    return nullptr;
+}
+void moveDoor(Obj script, Method transition, int from, int to) {
+    if (!transition || from < 0 || from > 2 || to < 0 || to > 2) return;
+    bool open = to != 2;
+    if (property(script,"get_IsOn") != open)
+        if (auto backing = unity.class_get_field_from_name(unity.object_get_class(script), "isOn"))
+            unity.field_set_value(script, backing, &open);
+    if (from != to)
+        unity.invoke(transition,script,{&from,&to});
+}
+void syncCode(Obj textMesh, const std::string &digits) {
+    if (keypadEntry(digits,digits) && unity.alive(textMesh) && unity.text(unity.call(textMesh,"get_text")) != digits)
+        unity.call(textMesh,"set_text","System.String",{unity.string_new(digits.c_str())});
 }
 void endAttackAnimation(Item &enemy) {
     auto animator = enemy.animator.get();
@@ -219,6 +259,7 @@ void setAttempt(Obj script, int count) {
 // The delayed wardrobe search has a second solo attack path that is independent of KillDistance.
 // Holding its completed-attempt count skips only the solo roll; the stock method still selects its next path.
 void wardrobeSearch(Item &item, int state, Obj searchName, const std::map<std::string, Vec3> &hiding,
+                    const std::map<std::string,std::string>& coverKeys, const std::map<Obj,std::string>& fixtures,
                     std::map<std::string, std::string> &kills) {
     auto script = item.script.get();
     int current = integer(script, "_currentAttempt");
@@ -232,13 +273,19 @@ void wardrobeSearch(Item &item, int state, Obj searchName, const std::map<std::s
             if (current > 0 && unity.alive(wardrobe) && !hiding.empty()) {
                 auto volume = unity.field(wardrobe, "ColliderInside");
                 auto centre = pos(unity.transform(wardrobe));
+                auto searched = fixtures.find(wardrobe);
                 for (const auto &actor : hiding) {
-                    auto feet = actor.second;
-                    auto closest = unity.alive(volume) && property(volume, "get_enabled")
-                                       ? unity.call(volume, "ClosestPoint", "UnityEngine.Vector3", {&feet})
-                                       : nullptr;
-                    bool inside =
-                        closest ? dist(feet, unity.value<Vec3>(closest)) < .6f : dist(feet, centre) < 1.6f;
+                    auto reserved = coverKeys.find(actor.first);
+                    bool inside = false;
+                    if (reserved != coverKeys.end()) {
+                        inside = searched != fixtures.end() && reserved->second == searched->second;
+                    } else {
+                        auto feet = actor.second;
+                        auto closest = unity.alive(volume) && property(volume, "get_enabled")
+                            ? unity.call(volume, "ClosestPoint", "UnityEngine.Vector3", {&feet}) : nullptr;
+                        inside = closest ? dist(feet, unity.value<Vec3>(closest)) < .6f
+                                         : dist(feet, centre) < 1.6f;
+                    }
                     if (inside) {
                         int low = 0, high = 100;
                         auto roll = unity.stat(unity.core("Random"), "Range", "System.Int32,System.Int32",
@@ -362,8 +409,12 @@ struct CoopStation::Data {
     std::map<std::string,unsigned> rejectedAudio;
     json lastRejected;
     Ref footAudio, fearSounds;
-    struct HidingArea {Ref collider;int type;};
-    std::vector<HidingArea> hidingAreas;
+    struct HidingArea {Ref script,collider,animation,exit;int type;};
+    std::map<std::string,HidingArea> hidingAreas;
+    std::map<Obj,std::string> hideKeys,coverCameraKeys;
+    std::map<std::string,Ref> lotteryWardrobes;
+    std::map<std::string,bool> remoteCovers;
+    double protectedUntil{};
     std::array<unsigned,7> heardKinds{};
     json lastHeard;
     Ref gameAudioSettings;
@@ -389,19 +440,26 @@ struct CoopStation::Data {
     Vec3 entrance{};
     Quat entranceRotation{};
     std::map<std::string, Item> items;
+    Method doorTransition{}, nextDoorPose{}, aimedInteractable{};
+    Obj recentAim{};
+    double nextAimSample{}, recentAimTime{-10};
+    std::map<std::string, Ref> stationCodes;
+    Ref ventilation;
     std::set<std::string> cards;
     std::map<std::string, std::string> kills;
     std::map<std::string, std::string> uniquePickups;
     std::map<Obj, std::string> interactions;
     std::set<std::string> pressed;
+    DoorTapHistory doorTaps;
     std::vector<std::pair<std::string, Ref>> lamps;
     Ref energy, rigidbody, controller, cameraParent;
     Vec3 cameraLocalPosition{};
     Quat cameraLocalRotation{};
     int expectedStory = -1;
     double expectedTimer = -1;
-    unsigned afterApplyMismatch{};
-    std::vector<Item *> enemies, puzzles;
+    unsigned afterApplyMismatch{}, doorCorrections{};
+    json lastDoorAction, lastDoorRequest, lastDoorDenial, lastMechanismDenial, lastMechanismRequest;
+    std::vector<Item *> enemies, puzzles, tumblers;
     std::set<std::string> interrupted;
     bool stockAttack{}, bodyKinematic{}, colliderEnabled{};
     CapsuleShape standing = authoredStandingCapsule();
@@ -441,6 +499,14 @@ void CoopStation::clear() {
     }
     for(auto &p:d->items){
         auto& item=p.second;
+        if(!d->host && item.finishedPick && unity.alive(item.script.get()) && property(item.script.get(),"get_LockMode"))
+            setBool(item.script.get(),"get_LockMode","set_LockMode",false);
+        if(unity.alive(item.keypad.get()) && unity.alive(item.keypadOwner.get())) {
+            auto panel=item.keypad.get();
+            auto f=unity.class_get_field_from_name(unity.object_get_class(panel),"lockParent");
+            if(f && !unity.field_get_value_object(f,panel))
+                unity.field_set_value_object(panel,f,item.keypadOwner.get());
+        }
         if(item.kind!=Kind::door || !unity.alive(item.script.get()))continue;
         const char* fields[]={"DoorOpenSound","DoorCloseSound"};
         for(size_t i=0;i<item.sounds.size() && i<2;++i){
@@ -504,6 +570,8 @@ bool CoopStation::attach(bool host) {
         d->storyKeys.push_back(std::move(key));
     }
     d->interaction.reset(first(unity.game("InteractionManager")));
+    if (!host && d->interaction.id)
+        d->aimedInteractable=unity.method(unity.object_get_class(d->interaction.get()),"FindInteractable","Interactable&");
     d->input.reset(unity.stat(unity.game("InputHandler"), "get_Instance"));
     d->keyHandler.reset(unity.call(p, "get_PlayerKeyHander"));
     auto catalog = unity.field(d->keyHandler.get(), "PlayerKeyTypes");
@@ -528,10 +596,35 @@ bool CoopStation::attach(bool host) {
     auto options=audioClass?unity.class_get_field_from_name(audioClass,"Audio"):nullptr;
     if(options)d->gameAudioSettings.reset(unity.field_get_value_object(options,nullptr));
     d->fearSounds.reset(unity.field(first(unity.game("PlayerBreathing")),"FearSounds"));
-    if(host)for(auto closet:unity.all(unity.game("Interactible_Wardrobe"))){
+    std::map<Obj,int> indices;
+    d->doorTransition=doorPoseMethod("OnStateChanged",2);
+    d->nextDoorPose=doorPoseMethod("GetNextDoorState",1);
+    for (auto generator : unity.all(unity.game("RandomClose"))) {
+        auto wardrobes=unity.field(generator,"Wardrobes");
+        if(wardrobes)for(size_t i=0;i<unity.array_length(wardrobes);++i){
+            auto closet=unity.elements<Obj>(wardrobes)[i];
+            if(!unity.alive(closet))continue;
+            auto key=sceneKey(unity.transform(closet),indices);
+            if(!key.empty())d->lotteryWardrobes.emplace(key,Ref(closet));
+        }
+        for (const char *name : {"CodePaper", "CodeProjector"}) {
+            auto clue = unity.field(generator,name);
+            if (unity.alive(clue)) {
+                d->stationCodes.emplace(name, Ref(clue));
+            }
+        }
+    }
+    d->ventilation.reset(first(unity.game("PlayerCondition")));
+    for(auto closet:unity.all(unity.game("Interactible_Wardrobe"))){
         auto inside=unity.field(closet,"ColliderInside");
+        auto anim=unity.field(closet,"AnimRoot"), exit=unity.field(closet,"PlayerExitPoint");
         int type=integer(closet,"LocationType",-1);
-        if(unity.alive(inside) && type>=1 && type<=3)d->hidingAreas.push_back({Ref(inside),type});
+        auto key=sceneKey(unity.transform(closet),indices);
+        if(key.empty()||!unity.alive(exit)||type<1||type>3)continue;
+        d->hideKeys.emplace(closet,key);
+        auto cameraRoot=unity.field(closet,"CameraRoot");
+        if(unity.alive(cameraRoot))d->coverCameraKeys.emplace(cameraRoot,key);
+        d->hidingAreas.emplace(key,Data::HidingArea{Ref(closet),Ref(inside),Ref(anim),Ref(exit),type});
     }
     d->footAudio.reset(unity.field(d->controller.get(),"m_AudioSource"));
     const char* footFields[]={"m_FootstepWalkLeftSounds","m_FootstepWalkRightSounds","m_FootstepRunLeftSounds",
@@ -559,7 +652,6 @@ bool CoopStation::attach(bool host) {
         if (property(box, "get_isTrigger"))
             boxes[unity.go(box)].push_back(box);
     d->audio.attach(boxes);
-    std::map<Obj, int> indices;
     for (auto trigger : unity.all(unity.game("StoryTrigger"))) {
         Data::Trigger area;
         area.script.reset(trigger);
@@ -583,6 +675,7 @@ bool CoopStation::attach(bool host) {
             d->lamps.emplace_back(std::move(key), Ref(lamp));
     }
     const char *types[] = {"Interactible_Door",
+                           "Interactible_Monitor",
                            "Animatronic",
                            "Cat",
                            "Owl",
@@ -620,8 +713,29 @@ bool CoopStation::attach(bool host) {
             if (item.type == "Interactible_Door") {
                 item.kind = Kind::door;
                 item.previousDoor = integer(script, "_currentState");
-                if (integer(script, "DoorTypeKey") == 1)
-                    item.clue.reset(unity.field(script, "CodeTexture"));
+                item.doorAnimation.reset(unity.field(script,"AnimObject"));
+                item.interactionCollider.reset(unity.call(script,"get_ColliderCahched"));
+                int lockType=integer(script,"DoorTypeKey");
+                if (lockType==1) item.clue.reset(unity.field(script,"CodeTexture"));
+                if (lockType==3) {
+                    auto prefab=unity.component(unity.field(script,"LockObject"),
+                        unity.cls("Assembly-CSharp.dll","LHToolkit","LHLock"));
+                    if(unity.alive(prefab)) {
+                        item.pickPrefab.reset(prefab);
+                        item.pickTolerance=unity.value<float>(unity.field(prefab,"sweetspotRange"));
+                        if(host) {
+                            item.pickSweetspot=unity.value<float>(unity.field(prefab,"sweetspot"));
+                            float range=unity.value<float>(unity.field(prefab,"rotateRange"))-item.pickTolerance-
+                                unity.value<float>(unity.field(prefab,"sweetspotFalloff"));
+                            if(boolean(prefab,"randomSweetspot") && range>0) {
+                                float low=-range;
+                                item.pickSweetspot=unity.value<float>(unity.stat(unity.core("Random"),"Range",
+                                    "System.Single,System.Single",{&low,&range}),item.pickSweetspot);
+                            }
+                            item.hasPickChallenge=true;
+                        }
+                    }
+                }
             } else if (item.type.compare(0, 6, "Pickup") == 0) {
                 item.kind = Kind::pickup;
                 item.interact.reset(unity.component(go, unity.game("Interactible_Pickup")));
@@ -638,6 +752,10 @@ bool CoopStation::attach(bool host) {
                     insert.first->second.clear(); // Ambiguous authored instances require exact paths.
             } else if (item.type != "Cat" && item.type != "Animatronic" && item.type != "Owl") {
                 item.kind = Kind::mechanism;
+                item.interactionCollider.reset(unity.call(script,"get_ColliderCahched"));
+                if (item.type == "Interactible_Monitor") {
+                    item.clue.reset(unity.field(script,"CodeTexture"));
+                }
                 item.key += "#" + item.type; // A door and its switch may share an owner.
                 if (item.type == "Telephone")
                     item.interact.reset(unity.component(go, unity.game("Interactable")));
@@ -730,6 +848,8 @@ bool CoopStation::attach(bool host) {
                     d->interactions.emplace(item.interact.get(), key);
             }
             auto added = d->items.emplace(key, std::move(item));
+            if (added.second && added.first->second.pickPrefab.id)
+                d->tumblers.push_back(&added.first->second);
             if (added.second && added.first->second.clue.id)
                 d->puzzles.push_back(&added.first->second);
             if (added.second && added.first->second.kind == Kind::enemy)
@@ -781,6 +901,13 @@ CoopStation::json CoopStation::capture() {
         if (item.kind == Kind::door && unity.alive(script)) {
             int current=integer(script,"_currentState");
             o["door"] = current;
+            item.doorAuthority.observe(current,property(script,"get_DoorClosed"));
+            o["doorRevision"]=item.doorAuthority.revision;
+            if(item.hasPickChallenge) o["pickSweetspot"]=item.pickSweetspot;
+            // Correct physical hinge drift even if logical enums already agree. Only
+            // publish the resting local pose, allowing each side to animate in between.
+            if (!property(item.doorAnimation.get(),"get_isPlaying"))
+                o["hinge"]=as_json(unity.value<Quat>(unity.call(item.transform.get(),"get_localRotation")));
             if(item.soundDoor>=0 && current>=0 && current!=item.soundDoor)
                 publish_sound({0,now(),SoundKind::door,"",item.key,current==2?1:0,pos(item.transform.get())},true);
             item.soundDoor=current;
@@ -788,6 +915,8 @@ CoopStation::json CoopStation::capture() {
                 o["clue"] = unity.text(unity.call(item.clue.get(), "get_text"));
             o["closed"] = property(script, "get_DoorClosed");
             o["on"] = property(script, "get_IsOn");
+        } else if (item.type == "Interactible_Monitor") {
+            o["ventilation"]=property(d->ventilation.get(),"get_IsOn");
         } else if (item.kind == Kind::mechanism) {
             auto source = item.type == "Interactible_Lamp" ? unity.call(script, "get_Light") : script;
             if (unity.alive(source)){
@@ -876,7 +1005,15 @@ CoopStation::json CoopStation::capture() {
     json sounds=json::array();
     for(auto& s:d->sounds.events)if(now()-s.time<=3.)
         sounds.push_back({s.id,s.time,int(s.kind),s.actor,s.object,s.clip,s.position.x,s.position.y,s.position.z});
-    return {{"campaign",d->campaign.capture(story,now())},{"soundSeq",d->sounds.last},{"sounds",std::move(sounds)},{"missionTime", timer},
+    json codes=json::object();
+    for(const auto &[key, label]:d->stationCodes) {
+        const auto digits=unity.text(unity.call(label.get(),"get_text"));
+        if(keypadEntry(digits,digits)) codes[key]=digits;
+    }
+    // A deterministic slot order keeps the station's independently randomized locker locks compact.
+    std::string locks;
+    for(const auto& entry:d->lotteryWardrobes)locks+=boolean(entry.second.get(),"Closed")?'1':'0';
+    return {{"coverLocks",std::move(locks)},{"codes",std::move(codes)},{"campaign",d->campaign.capture(story,now())},{"soundSeq",d->sounds.last},{"sounds",std::move(sounds)},{"missionTime", timer},
             {"energy", energy},
             {"lamps", std::move(lamps)},
             {"story", story},
@@ -885,8 +1022,8 @@ CoopStation::json CoopStation::capture() {
             {"props", std::move(props)},
             {"pickups", std::move(pickups)}};
 }
-void CoopStation::apply(const json &state, double hostStamp) {
-    if (!valid() || d->host || !state.is_object())
+void CoopStation::apply(const json &state, double hostStamp, bool restoreHost) {
+    if (!valid() || (d->host && !restoreHost) || !state.is_object())
         return;
     if(field(state,"sounds").is_array() && field(state,"soundSeq").is_number_unsigned() && hostStamp>0){
         std::deque<StationSound> sounds;
@@ -903,13 +1040,32 @@ void CoopStation::apply(const json &state, double hostStamp) {
         }
         d->heard.receive(sounds,state.at("soundSeq").get<uint64_t>(),hostStamp,[&](const auto& s){play_sound(s);});
     }
+    const auto locks=text(state,"coverLocks");
+    if(locks.size()==d->lotteryWardrobes.size() && locks.find_first_not_of("01")==std::string::npos){
+        size_t slot=0;
+        for(const auto& entry:d->lotteryWardrobes){
+            auto closet=entry.second.get();
+            const bool locked=locks[slot++]=='1';
+            if(!unity.alive(closet) || boolean(closet,"Closed")==locked)continue;
+            if(locked)unity.call(closet,"Close");
+            else {
+                // The unlocked prefab already uses the same 90-degree door rotation as Close().
+                // Flipping accessibility must not play a local entry/camera animation.
+                auto field=unity.class_get_field_from_name(unity.object_get_class(closet),"Closed");
+                bool open=false;
+                if(field)unity.field_set_value(closet,field,&open);
+            }
+        }
+    }
+    const auto &codes=field(state,"codes");
+    if(codes.is_object()) for(const auto &[key,label]:d->stationCodes) {
+        auto entry=codes.find(key);
+        if(entry!=codes.end() && entry->is_string()) syncCode(label.get(),entry->get<std::string>());
+    }
     int desired = int(num(state, "story", -1));
     auto story = d->story.get();
     auto key = text(state, "storyKey");
-    if (!key.empty()) {
-        auto it = std::find(d->storyKeys.begin(), d->storyKeys.end(), key);
-        desired = it == d->storyKeys.end() ? -1 : int(it - d->storyKeys.begin()) + 1;
-    }
+    desired = resolveStory(d->storyKeys,key,desired);
     int current = unity.value<int>(unity.call(story, "GetIndex"), -1);
     auto light = d->energy.get();
     int energy = int(num(state, "energy", -1));
@@ -925,7 +1081,7 @@ void CoopStation::apply(const json &state, double hostStamp) {
     // Completed story objects are destroyed. Advance through the live point once; replaying LoadPoint
     // from zero can invoke old delegates, duplicate checkpoint effects, or run a cutscene repeatedly.
     d->expectedStory = desired;
-    d->campaign.apply(field(state,"campaign"),desired,now());
+    d->campaign.apply(field(state,"campaign"),desired,now(),restoreHost);
     d->afterApplyMismatch = 0;
     auto transition = std::make_pair(current, desired);
     if (current > 0 && current < desired && size_t(desired) <= d->storyKeys.size() &&
@@ -958,8 +1114,9 @@ void CoopStation::apply(const json &state, double hostStamp) {
         if (!unity.alive(script))
             continue;
         // Mission setup can re-enable these colliders; the host owns story volume events.
-        for (auto &collider : t.colliders)
-            setBool(collider.get(), "get_enabled", "set_enabled", false);
+        if (!d->host)
+            for (auto &collider : t.colliders)
+                setBool(collider.get(), "get_enabled", "set_enabled", false);
         const auto &entry = field(triggers, saved.first.c_str());
         if (entry.is_object()) {
             setFieldFlag(script, "_onceEnter", entry, "entered");
@@ -974,7 +1131,7 @@ void CoopStation::apply(const json &state, double hostStamp) {
             return;
         for (auto &o : list) {
             auto found = d->items.find(text(o, "key"));
-            if (found == d->items.end() && pickups) {
+            if (pickups && !text(o,"id").empty()) {
                 auto alias = d->uniquePickups.find(text(o, "id"));
                 if (alias != d->uniquePickups.end() && !alias->second.empty())
                     found = d->items.find(alias->second);
@@ -982,7 +1139,8 @@ void CoopStation::apply(const json &state, double hostStamp) {
             if (found == d->items.end())
                 continue;
             auto &item = found->second;
-            if ((item.kind == Kind::pickup) != pickups)
+            if ((item.kind == Kind::pickup) != pickups ||
+                (pickups && !text(o,"id").empty() && text(o,"id")!=item.identity))
                 continue;
             if (pickups) {
                 if (!flag(o, "visible", flag(o, "active")))
@@ -1009,10 +1167,20 @@ void CoopStation::apply(const json &state, double hostStamp) {
                 }
                 continue;
             }
+            if (item.type=="Interactible_Monitor") {
+                if(field(o,"ventilation").is_boolean()) {
+                    bool on=flag(o,"ventilation");
+                    setBool(d->ventilation.get(),"get_IsOn","set_IsOn",on);
+                    if(!on && property(s,"get_LockMode"))
+                        setBool(s,"get_LockMode","set_LockMode",false);
+                }
+                continue;
+            }
             if (item.kind == Kind::mechanism) {
                 if (!field(o, "on").is_boolean())
                     continue;
                 bool on = flag(o, "on");
+                item.powerRequest.acknowledge(on);
                 auto source = item.type == "Interactible_Lamp" ? unity.call(s, "get_Light") : s;
                 if (unity.alive(source) && property(source, "get_IsOn") != on) {
                     if (item.type == "Interactible_ElectroBox")
@@ -1031,9 +1199,11 @@ void CoopStation::apply(const json &state, double hostStamp) {
                     for (auto par = item.parents.rbegin(); par != item.parents.rend(); ++par)
                         if (unity.alive(par->get()) && !self(par->get()))
                             unity.active(par->get(), true);
-                setBool(s, "get_enabled", "set_enabled", false);
-                setBool(item.agent.get(), "get_enabled", "set_enabled", false);
-                setBool(item.findDoor.get(), "get_enabled", "set_enabled", false);
+                if (!d->host) {
+                    setBool(s, "get_enabled", "set_enabled", false);
+                    setBool(item.agent.get(), "get_enabled", "set_enabled", false);
+                    setBool(item.findDoor.get(), "get_enabled", "set_enabled", false);
+                }
                 const auto &branches = field(o, "branches"), &renders = field(o, "render");
                 if (branches.is_array() && branches.size() == item.branches.size())
                     for (size_t i = 0; i < branches.size(); i++) {
@@ -1052,33 +1222,50 @@ void CoopStation::apply(const json &state, double hostStamp) {
             }
             if (item.kind == Kind::door) {
                 // LockMode is the individual player's keypad camera and modal UI, not a door lock state.
-                auto clue = item.clue.get();
-                if (unity.alive(clue) && field(o, "clue").is_string()) {
-                    auto value = text(o, "clue");
-                    if (keypadEntry(value, value) && unity.text(unity.call(clue, "get_text")) != value)
-                        unity.call(clue, "set_text", "System.String", {unity.string_new(value.c_str())});
+                int desired=int(num(o,"door",-1)), current=integer(s,"_currentState");
+                if(desired<0 || desired>2 || !field(o,"closed").is_boolean()) continue;
+                const auto &wireRevision=field(o,"doorRevision");
+                auto revision=wireRevision.is_number_unsigned()?wireRevision.get<std::uint64_t>():0;
+                if(revision && revision<item.doorAuthority.revision) continue;
+                bool locked=flag(o,"closed");
+                if(item.pickPrefab.id && field(o,"pickSweetspot").is_number()) {
+                    item.pickSweetspot=num(o,"pickSweetspot");
+                    item.hasPickChallenge=true;
                 }
-                if (!flag(o, "closed") && property(s, "get_LockMode"))
-                    setBool(s, "get_LockMode", "set_LockMode", false);
-                setBool(s, "get_IsOn", "set_IsOn", flag(o, "on"));
-                setBool(s, "get_DoorClosed", "set_DoorClosed", flag(o, "closed"));
-                int dg = int(num(o, "door", -1)), current = integer(s, "_currentState");
-                if (dg >= 0 && dg <= 2 && current != dg) {
-                    if (dg == 2)
-                        unity.call(s, "ForceClose");
-                    else {
-                        bool left = dg == 0;
-                        unity.call(s, "ForceOpen", "System.Boolean", {&left});
+                syncCode(item.clue.get(),text(o,"clue"));
+                if (!locked && property(s,"get_LockMode")) setBool(s,"get_LockMode","set_LockMode",false);
+                setBool(s,"get_DoorClosed","set_DoorClosed",locked);
+                auto animation=item.doorAnimation.get();
+                if(current!=desired) ++d->doorCorrections;
+                if(current!=desired && property(animation,"get_isPlaying")) {
+                    unity.call(s,"StopAllCoroutines");
+                    unity.call(animation,"Stop");
+                }
+                moveDoor(s,d->doorTransition,current,desired);
+                if(field(o,"hinge").is_object() && !property(animation,"get_isPlaying")) {
+                    auto leaf=item.transform.get();
+                    auto wanted=orient(field(o,"hinge"));
+                    auto actual=unity.value<Quat>(unity.call(leaf,"get_localRotation"));
+                    float cosine=std::abs(wanted.x*actual.x+wanted.y*actual.y+wanted.z*actual.z+wanted.w*actual.w);
+                    if(cosine<.999999f) {
+                        unity.call(leaf,"set_localRotation","UnityEngine.Quaternion",{&wanted});
+                        ++d->doorCorrections;
                     }
                 }
-                item.previousDoor = dg;
-                if (integer(s, "_currentState") != dg)
+                item.previousDoor=desired;
+                item.doorAuthority={desired,locked,revision};
+                if(integer(s,"_currentState")!=desired || property(s,"get_DoorClosed")!=locked)
                     ++d->afterApplyMismatch;
             } else {
                 if (field(o, "position").is_object() && field(o, "rotation").is_object()) {
                     auto location = point(field(o, "position"));
                     auto rotation = orient(field(o, "rotation"));
-                    if (item.kind == Kind::enemy) {
+                    if (item.kind == Kind::enemy && restoreHost) {
+                        auto agent = item.agent.get();
+                        if (unity.alive(agent) && property(agent,"get_isOnNavMesh"))
+                            unity.call(agent,"Warp","UnityEngine.Vector3",{&location});
+                        move(item.transform.get(),location,rotation);
+                    } else if (item.kind == Kind::enemy) {
                         const double received = now();
                         VisualPose sample;
                         sample.feet = location;
@@ -1225,32 +1412,130 @@ bool CoopStation::sample_interaction() {
             unity.call(script, "set_StateEx", "AnimatronicState", {&patrol});
         }
         if (d->host) {
-            d->kills.emplace("host", item->key);
+            if(clock>=d->protectedUntil)d->kills.emplace("host", item->key);
             d->stockAttack = true;
+            if(clock<d->protectedUntil)
+                respawn(pos(d->playerTransform.get()),rot(d->playerTransform.get()),false);
+        }
+    }
+    for(auto item:d->tumblers) {
+        if(!item->hasPickChallenge) continue;
+        auto s=item->script.get(),go=unity.field(s,"_currentLockObject");
+        if(!unity.alive(go)) {
+            item->pickPanel.reset();
+            item->finishedPick=false;
+            continue;
+        }
+        if(!unity.alive(item->pickPanel.get()) || unity.go(item->pickPanel.get())!=go) {
+            auto panel=unity.component(go,unity.cls("Assembly-CSharp.dll","LHToolkit","LHLock"));
+            if(!unity.alive(panel)) continue;
+            item->pickPanel.reset(panel);
+            item->finishedPick=false;
+            auto f=unity.class_get_field_from_name(unity.object_get_class(panel),"sweetspot");
+            if(f) unity.field_set_value(panel,f,&item->pickSweetspot);
+        }
+        auto panel=item->pickPanel.get();
+        if(!d->host && !item->finishedPick && integer(panel,"lockState")==3 && boolean(panel,"_isUnlocking")) {
+            // The original cylinder reached its solved state and already started
+            // its one-second completion sound. Defer the subsequent global Unlock.
+            auto pick=unity.field(panel,"lockpick");
+            if(!unity.alive(pick)) continue;
+            item->finishedPickAngle=unity.value<Vec3>(unity.call(pick,"get_localEulerAngles")).z;
+            unity.call(panel,"StopAllCoroutines");
+            item->finishedPick=true;
         }
     }
     if (!d->host) {
         for (auto door : d->puzzles) {
-            auto go = unity.field(door->script.get(), "_currentLockObject");
-            if (unity.alive(go) && (!unity.alive(door->keypad.get()) || unity.go(door->keypad.get()) != go)) {
-                auto panel = unity.component(go, unity.cls("Assembly-CSharp.dll", "LHToolkit", "LHElectroPanelLock"));
-                if (unity.alive(panel)) {
-                    door->keypad.reset(panel);
-                    door->lastKeyInput.clear();
-                }
+            auto script=door->script.get();
+            auto go=unity.field(script,door->kind==Kind::door?"_currentLockObject":"_currentMonitorObject");
+            if (!unity.alive(go)) {
+                door->keypad.reset();
+                door->keypadOwner.reset();
+                door->pendingDigits.clear();
+                continue;
+            }
+            if (!unity.alive(door->keypad.get()) || unity.go(door->keypad.get())!=go) {
+                auto panel=unity.component(go,unity.cls("Assembly-CSharp.dll","LHToolkit","LHElectroPanelLock"));
+                if (!unity.alive(panel)) continue;
+                door->keypad.reset(panel);
+                door->keypadOwner.reset(unity.field(panel,"lockParent"));
+                // The original Enter() guards a missing lockParent. Keep this local UI
+                // and its sounds alive, and let only an accepted host answer unlock.
+                auto ownerField=unity.class_get_field_from_name(unity.object_get_class(panel),"lockParent");
+                if(ownerField) unity.field_set_value_object(panel,ownerField,nullptr);
+                door->lastKeyInput.clear();
+                door->pendingDigits.clear();
+            }
+            auto panel=door->keypad.get();
+            auto clue=unity.text(unity.call(door->clue.get(),"get_text"));
+            if(!keypadEntry(clue,clue)) continue;
+            if(unity.text(unity.field(panel,"Code"))!=clue) {
+                auto codeField=unity.class_get_field_from_name(unity.object_get_class(panel),"Code");
+                if(codeField) unity.field_set_value_object(panel,codeField,unity.string_new(clue.c_str()));
+            }
+            auto digits=unity.text(unity.field(panel,"InputCode"));
+            if(digits!=door->lastKeyInput) {
+                // Automatic Enter(false) preserves InputCode. An explicit later
+                // Enter(true) can clear it before the next 10 Hz network sample.
+                if(keypadEntry(digits,clue)) door->pendingDigits=digits;
+                door->lastKeyInput=std::move(digits);
             }
         }
     }
     bool pressed = property(d->input.get(), "get_ActionClick");
     bool edge = pressed && !d->actionDown;
+    Obj rayHit=nullptr;
+    if (!d->host && d->aimedInteractable && (edge || clock>=d->nextAimSample)) {
+        d->nextAimSample=clock+.1;
+        Obj hit=nullptr;
+        if (unity.value<bool>(unity.invoke(d->aimedInteractable,d->interaction.get(),{&hit})) && d->interactions.count(hit)) {
+            rayHit=hit;
+            d->recentAim=hit; // The scene items keep this managed component alive.
+            d->recentAimTime=clock;
+            d->items.at(d->interactions.at(hit)).lastHovered=clock;
+        }
+    }
     if (edge && !d->host) {
-        auto picked = unity.field(d->interaction.get(), "m_CurrentCrosshairInteractable");
-        if (!picked)
-            picked = unity.field(d->interaction.get(), "m_CurrentInteractable");
+        auto picked = rayHit ? rayHit : unity.field(d->interaction.get(), "m_CurrentCrosshairInteractable");
+        if (!picked) picked = unity.field(d->interaction.get(), "m_CurrentInteractable");
+        if (!picked && clock-d->recentAimTime<.25) picked=d->recentAim;
         d->campaign.press(picked);
         auto it = d->interactions.find(picked);
-        if (it != d->interactions.end())
+        if (it!=d->interactions.end()) {
             d->pressed.insert(it->second);
+            auto &entry=d->items.at(it->second);
+            if(entry.kind==Kind::door && entry.doorAuthority.revision) {
+                int from=entry.doorAuthority.pose;
+                entry.requestedDoor=unity.value<int>(unity.invoke(d->nextDoorPose,entry.script.get(),{&from}),-1);
+                entry.pressedDoor=entry.doorAuthority;
+                entry.pendingDoorTap=std::uint64_t(clock*1000000.);
+            }
+        }
+    }
+    // CanStart_Interact clears the crosshair on the same frame as the touch.
+    // Its post-interaction target survives in m_LastInteractable. A transition
+    // on that exact leaf is evidence of a stock interaction even when the short
+    // input trigger disappeared between renders. Applied snapshots never change
+    // a leaf away from the acknowledged state.
+    if(!d->host) {
+        for(const char *slot:{"m_CurrentCrosshairInteractable","m_CurrentInteractable","m_LastInteractable"}) {
+            auto target=unity.field(d->interaction.get(),slot);
+            auto found=d->interactions.find(target);
+            if(found==d->interactions.end()) continue;
+            auto &door=d->items.at(found->second);
+            if (door.type=="Interactible_ElectroBox" && !door.lastOn && property(target,"get_IsOn"))
+                door.powerRequest.activate(clock);
+            if(door.kind!=Kind::door) continue;
+            door.lastHovered=clock;
+            int actual=integer(target,"_currentState");
+            if(door.doorAuthority.canMove(door.doorAuthority.revision,door.doorAuthority.pose,actual) &&
+               unity.field(target,"m_InteractActor")==d->playerGo.get()) {
+                door.pressedDoor=door.doorAuthority;
+                door.requestedDoor=actual;
+                d->pressed.insert(door.key);
+            }
+        }
     }
     d->actionDown = pressed;
     return edge;
@@ -1270,30 +1555,54 @@ CoopStation::json CoopStation::local_intents() {
             continue;
         Obj s = item.script.get(), g = item.object.get();
         bool live = active(g);
-        int door = item.kind == Kind::door && live ? integer(s, "_currentState") : -1;
-        bool doorChange =
-            item.kind == Kind::door && item.previousDoor >= 0 && door >= 0 && door != item.previousDoor;
         bool vanished = item.kind == Kind::pickup && item.previousLive && !live;
         bool use = pressed.count(item.key) != 0;
-        if (item.clue.id) {
-            // Keep the managed panel reference until its last typed value is read. On a correct digit
-            // the original Unity panel destroys its GameObject before the next network tick.
-            auto panel = item.keypad.get();
-            if (panel) {
-                auto entered = unity.text(unity.field(panel, "InputCode"));
-                if (entered.size() > 32)
-                    entered.erase(0, entered.size() - 32);
-                auto clue = unity.text(unity.call(item.clue.get(), "get_text"));
-                if (entered != item.lastKeyInput && keypadEntry(entered, clue))
-                    out.push_back({{"action", "keypad"}, {"input", entered}, {"key", item.key}});
-                item.lastKeyInput = std::move(entered);
-                if (!unity.alive(panel))
-                    item.keypad.reset();
+        if(item.clue.id) {
+            bool locked=item.kind==Kind::door?item.doorAuthority.locked:property(d->ventilation.get(),"get_IsOn");
+            if(locked && !item.pendingDigits.empty() && t-item.lastIntent>.55) {
+                int from=item.doorAuthority.pose;
+                int to=item.kind==Kind::door?
+                    unity.value<int>(unity.invoke(d->nextDoorPose,s,{&from}),-1):-1;
+                out.push_back({{"action","keypad"},{"input",item.pendingDigits},{"key",item.key},{"poseTo",to},
+                               {"from",from},{"doorRevision",item.doorAuthority.revision}});
+                item.lastIntent=t;
+                // Retry a valid code while waiting for the authoritative unlock.
+                const auto clue=unity.text(unity.call(item.clue.get(),"get_text"));
+                if(clue.empty() || item.pendingDigits.find(clue)==std::string::npos) item.pendingDigits.clear();
             }
-            if (property(s, "get_DoorClosed")) {
-                item.previousDoor = door;
-                continue; // The guest's keypad never commandeers the host's camera.
+            if(locked || item.kind==Kind::mechanism) continue;
+        }
+        if(item.kind==Kind::door) {
+            if(item.finishedPick && item.doorAuthority.locked && t-item.lastIntent>.55) {
+                int from=item.doorAuthority.pose;
+                int to=unity.value<int>(unity.invoke(d->nextDoorPose,s,{&from}),-1);
+                out.push_back({{"action","lockpick"},{"angle",item.finishedPickAngle},{"key",item.key},
+                               {"poseTo",to},{"from",from},{"doorRevision",item.doorAuthority.revision}});
+                item.lastIntent=t;
             }
+            if(item.pickPrefab.id && item.doorAuthority.locked) continue;
+            // Stock mobile Update stores the actor on the exact leaf and starts the
+            // transition. It can consume a touch entirely between our callbacks. The
+            // guest's canonical snapshot never moves a leaf away from its own pose.
+            if(live) {
+                int actual=integer(s,"_currentState");
+                bool nativeTap=item.doorAuthority.canMove(item.doorAuthority.revision,item.doorAuthority.pose,actual) &&
+                    unity.field(s,"m_InteractActor")==d->playerGo.get();
+                if(nativeTap && (t-item.lastHovered<.8 || dist(pos(item.transform.get()),playerPos)<=4.f)) {
+                    use=true;
+                    item.pressedDoor=item.doorAuthority;
+                    item.requestedDoor=actual;
+                }
+            }
+            if(use && live && item.pressedDoor.canMove(item.pressedDoor.revision,item.pressedDoor.pose,item.requestedDoor)) {
+                if (!item.pendingDoorTap) item.pendingDoorTap=std::uint64_t(t*1000000.);
+                d->lastDoorRequest={{"key",item.key},{"from",item.pressedDoor.pose},{"to",item.requestedDoor},
+                                   {"revision",item.pressedDoor.revision}};
+                out.push_back({{"action","door"},{"key",item.key},{"from",item.pressedDoor.pose},
+                               {"poseTo",item.requestedDoor},{"doorRevision",item.pressedDoor.revision},{"tap",item.pendingDoorTap}});
+                item.lastIntent=t;
+            } else item.pendingDoorTap=0;
+            continue;
         }
         if(item.type=="Telephone")continue; // Owned narrative actions use the campaign protocol.
         const bool mechanism = item.kind == Kind::mechanism;
@@ -1306,21 +1615,29 @@ CoopStation::json CoopStation::local_intents() {
                 item.lastOn = on;
             }
         }
+        const bool breaker=item.type=="Interactible_ElectroBox";
+        bool power=false;
+        if (breaker) {
+            if (use || (changed && item.lastOn)) item.powerRequest.activate(t);
+            power=item.powerRequest.pending(t);
+            // An older off snapshot can arrive between the original touch and the
+            // next network sample. Only an on snapshot acknowledges this action.
+            use=changed=false;
+        }
         if (live && dist(pos(item.transform.get()), playerPos) > 4)
-            use = doorChange = changed = false;
+            use = changed = power = false;
         if (item.kind == Kind::pickup && (vanished || use))
             item.retryPickupUntil = t + 8.;
         const bool retryPickup = item.kind == Kind::pickup && t < item.retryPickupUntil &&
                                  dist(playerPos, item.lastPickupPosition) <= 4;
-        if ((doorChange || vanished || use || changed || retryPickup) && t - item.lastIntent > .45) {
-            out.push_back({{"action", mechanism ? "use" : (item.kind == Kind::door ? "door" : "pickup")},
+        if ((vanished || use || changed || power || retryPickup) && t - item.lastIntent > .45) {
+            if(breaker) d->lastMechanismRequest={{"key",item.key},{"want",true}};
+            out.push_back({{"action", mechanism ? "use" : "pickup"},
                            {"id", item.identity},
-                           {"want", item.lastOn},
-                           {"key", item.key},
-                           {"from", item.previousDoor}});
+                           {"want", breaker || item.lastOn},
+                           {"key", item.key}});
             item.lastIntent = t;
         }
-        item.previousDoor = door;
         item.previousLive = live;
     }
     return out;
@@ -1337,7 +1654,7 @@ void CoopStation::accept(const json &inputs, Vec3 where, const std::string &acto
             return dist(p,at)<=reach && lineClear(p,at,target,d->playerTransform.get());
         },[&](Obj p){return fast_forward(p,true);}))continue;
         auto found = d->items.find(text(intent, "key"));
-        if (found == d->items.end()) {
+        if (text(intent,"action")=="pickup" && !text(intent,"id").empty()) {
             auto alias = d->uniquePickups.find(text(intent, "id"));
             if (alias != d->uniquePickups.end() && !alias->second.empty())
                 found = d->items.find(alias->second);
@@ -1346,74 +1663,115 @@ void CoopStation::accept(const json &inputs, Vec3 where, const std::string &acto
             continue;
         auto &item = found->second;
         const std::string action = text(intent, "action");
-        bool keypad = action == "keypad" && item.kind == Kind::door && item.clue.id;
-        if (!keypad && (action != "door" || item.kind != Kind::door) &&
+        if(action=="pickup" && !text(intent,"id").empty() && text(intent,"id")!=item.identity) continue;
+        bool keypad = action == "keypad" && item.clue.id;
+        bool lockpick=action=="lockpick" && item.pickPrefab.id && item.hasPickChallenge;
+        if (!keypad && !lockpick && (action != "door" || item.kind != Kind::door) &&
             (action != "pickup" || item.kind != Kind::pickup) &&
             (action != "use" || item.kind != Kind::mechanism || item.type == "Telephone"))
             continue;
+        int poseFrom=readDoorPose(field(intent,"from")), poseTo=readDoorPose(field(intent,"poseTo"));
+        if(item.kind==Kind::door && (poseFrom<0 || poseTo<0)) continue;
         auto s = item.script.get();
         auto g = item.object.get();
-        if (!item.claim.available() || !active(g) || !unity.alive(s) || !property(s, "get_isActiveAndEnabled"))
+        const bool breaker=item.type=="Interactible_ElectroBox";
+        if (!item.claim.available() || !active(g) || !unity.alive(s) || !property(s, "get_isActiveAndEnabled")) {
+            if (breaker) d->lastMechanismDenial={{"key",item.key},{"actor",actor},{"reason","inactive fixture"}};
             continue;
+        }
         Vec3 target = pos(item.transform.get());
         Vec3 origin = where;
         origin.y += .9f;
         float reach = 3.f;
-        if (item.interact.get()) {
-            float configured = unity.value<float>(unity.field(item.interact.get(), "InteractDistance"));
+        if (unity.alive(item.interactionCollider.get())) {
+            auto closest=unity.call(item.interactionCollider.get(),"ClosestPoint","UnityEngine.Vector3",{&origin});
+            if(closest) target=unity.value<Vec3>(closest);
+        }
+        auto interact=item.interact.get()?item.interact.get():s;
+        if (interact) {
+            float configured = unity.value<float>(unity.field(interact, "InteractDistance"));
             if (configured > 0)
                 reach = configured;
         }
-        if (dist(origin, target) > reach || now() - item.lastIntent < .45)
-            continue;
-        if (!lineClear(origin, target, item.transform.get(), d->playerTransform.get()))
-            continue;
-        if (keypad) {
-            auto point = unity.field(d->story.get(), "CurrentStoryPoint");
-            auto clue = unity.call(item.clue.get(), "get_text");
-            auto entered = text(intent, "input");
-            // LHElectroPanelLock.Enter(false) uses this String.Contains comparison then sends
-            // "Unlock" to the owning door. Never open a keypad camera on the host for a peer.
-            bool allowed = acceptsKeypad(entered, unity.text(clue), property(s, "get_DoorClosed"),
-                property(s, "CanInteract"), unity.alive(point) && unity.field(point, "Door") == s, [&] {
-                    auto input = unity.string_new(entered.c_str());
-                    return unity.value<bool>(unity.call(input, "Contains", "System.String", {clue}));
-                });
-            if (allowed) {
-                item.lastIntent = now();
-                if (property(s, "get_LockMode")) {
-                    unity.call(s, "Unlock"); // The host is using this same keypad.
-                } else {
-                    // SetDoorClosed(false) dispatches the authored OnDoorUnlocked delegate, including
-                    // mission progress. The local SetLookMode(false) branch is only for the operator.
-                    bool no = false;
-                    unity.call(s, "set_DoorClosed", "System.Boolean", {&no});
-                    auto sound = unity.field(s, "ElectroDoorOpenSound");
-                    if (unity.alive(sound))
-                        unity.call(s, "PlaySound", "UnityEngine.AudioClip", {sound});
-                    unity.call(s, "TryInteract", "UnityEngine.GameObject", {d->playerGo.get()});
-                }
+        auto denied=[&](const char* reason){
+            auto &last=item.kind==Kind::door ? d->lastDoorDenial : d->lastMechanismDenial;
+            if(item.kind==Kind::door || item.kind==Kind::mechanism) last={{"key",item.key},{"action",action},{"reason",reason},
+                {"distance",dist(origin,target)},{"limit",reach},{"actor",actor}};
+        };
+        if (dist(origin,target)>reach) {denied("reach");continue;}
+        if (now()-item.lastIntent<.45) {denied("cooldown");continue;}
+        if (!lineClear(origin,target,item.transform.get(),d->playerTransform.get())) {denied("obstruction");continue;}
+        if (keypad || lockpick) {
+            auto clue=unity.text(unity.call(item.clue.get(),"get_text"));
+            const auto entered=text(intent,"input");
+            bool monitor=item.type=="Interactible_Monitor";
+            bool locked=monitor?property(d->ventilation.get(),"get_IsOn"):property(s,"get_DoorClosed");
+            if(lockpick) {
+                if(!locked || !property(s,"CanInteract") || !property(d->player.get(),"get_HasLockpicks") ||
+                   !field(intent,"angle").is_number() ||
+                   !lockpickMatches(num(intent,"angle",999.f),item.pickSweetspot,item.pickTolerance)) continue;
+            } else if(!acceptsKeypad(entered,clue,locked,property(s,"CanInteract"),unity.alive(item.clue.get()),
+                              [&]{return entered.find(clue)!=std::string::npos;})) continue;
+            if(monitor) {
+                setBool(d->ventilation.get(),"get_IsOn","set_IsOn",false);
+                if(property(s,"get_LockMode")) setBool(s,"get_LockMode","set_LockMode",false);
+            } else {
+                int from=integer(s,"_currentState"), to=poseTo;
+                const auto &revision=field(intent,"doorRevision");
+                item.doorAuthority.observe(from,locked);
+                if(!revision.is_number_unsigned() || !item.doorAuthority.canMove(revision.get<std::uint64_t>(),
+                       poseFrom,to) || to==2 || !d->doorTransition) continue;
+                // Run the original unlock notification, including OpenLockedDoor's
+                // subscription. Only an operator already at this keypad exits its UI.
+                setBool(s,"get_DoorClosed","set_DoorClosed",false);
+                if(property(s,"get_LockMode")) setBool(s,"get_LockMode","set_LockMode",false);
+                auto sound=unity.field(s,"ElectroDoorOpenSound");
+                if(unity.alive(sound)) unity.call(s,"PlaySound","UnityEngine.AudioClip",{sound});
+                moveDoor(s,d->doorTransition,integer(s,"_currentState"),to);
+                item.doorAuthority.observe(integer(s,"_currentState"),property(s,"get_DoorClosed"));
             }
+            d->lastDoorAction={{"actor",actor},{"action",action},{"key",item.key},
+                               {"pose",item.doorAuthority.pose},{"revision",item.doorAuthority.revision}};
+            item.lastIntent=now();
         } else if (item.kind == Kind::mechanism) {
             auto source = item.type == "Interactible_Lamp" ? unity.call(s, "get_Light") : s;
+            // The shipped breakers can only turn on. Stock CanInteract additionally
+            // tests the local host player's life; this interaction belongs to the
+            // living remote actor already validated by the match.
             if (!unity.alive(source) || !field(intent, "want").is_boolean() ||
-                property(source, "get_IsOn") == flag(intent, "want") || !property(s, "CanInteract"))
-                continue;
+                property(source, "get_IsOn") == flag(intent, "want") ||
+                (breaker ? !flag(intent,"want") : !property(s, "CanInteract"))) {denied("switch state");continue;}
             item.lastIntent = now();
             item.soundOperator=actor;
             unity.call(s, "TryInteract", "UnityEngine.GameObject", {d->playerGo.get()});
         } else if (item.kind == Kind::door) {
-            int type = integer(s, "DoorTypeKey");
-            if ((type == 1 || type == 3) && property(s, "get_DoorClosed"))
-                continue; // Only the player at the puzzle can operate their keypad or lockpicks.
-            int previous = int(num(intent, "from", -1));
-            if (previous >= 0 && integer(s, "_currentState") != previous)
-                continue;
-            if (!property(s, "CanInteract"))
-                continue;
-            item.lastIntent = now();
-            item.soundOperator=actor;
-            unity.call(s, "TryInteract", "UnityEngine.GameObject", {d->playerGo.get()});
+            int from=integer(s,"_currentState"), to=poseTo;
+            const auto &revision=field(intent,"doorRevision");
+            bool locked=property(s,"get_DoorClosed");
+            item.doorAuthority.observe(from,locked);
+            if(!revision.is_number_unsigned() || !d->doorTransition ||
+               !item.doorAuthority.canMove(revision.get<std::uint64_t>(),poseFrom,to) ||
+               !property(s,"CanInteract") || !property(s,"CanOpenDoor")) {denied("pose, revision or animation");continue;}
+            // Native base TryInteract publishes OnInteract, which owns story actions
+            // such as ShutdownTime's exit door. Calling the derived method would
+            // toggle the leaf from the host's position and open the host's puzzle UI.
+            auto dispatch=unity.method(unity.game("Interactable"),"TryInteract","UnityEngine.GameObject");
+            if(!dispatch) continue;
+            // ShutdownTime subscribes even failed attempts with a broken card. Preserve
+            // that authored order, while a retransmission can never use the same tap twice.
+            if(intent.contains("tap")) {
+                const auto &tap=field(intent,"tap");
+                if(!tap.is_number_unsigned() || tap==0 || !d->doorTaps.remember(actor,tap.get<std::uint64_t>())) continue;
+            }
+            item.lastIntent=now(); // Also bounds duplicate attempts from older clients without tap IDs.
+            unity.invoke(dispatch,s,{d->playerGo.get()}); // Stock base always returns false after notification.
+            if(locked && (integer(s,"DoorTypeKey")!=2 || !property(s,"CheckCard"))) continue;
+            if(integer(s,"_currentState")!=from) continue;
+            moveDoor(s,d->doorTransition,from,to);
+            item.doorAuthority.observe(integer(s,"_currentState"),property(s,"get_DoorClosed"));
+            d->lastDoorAction={{"actor",actor},{"action",action},{"key",item.key},
+                               {"pose",item.doorAuthority.pose},{"revision",item.doorAuthority.revision}};
+            item.lastIntent=now();
         } else {
             if (integer(s, "PickupType") == 1 &&
                 (!item.interact.get() || !property(item.interact.get(), "CanInteract")))
@@ -1450,6 +1808,13 @@ std::pair<Vec3, Quat> CoopStation::checkpoint() {
     if (after != d->checkpoints.begin())
         return std::prev(after)->second;
     return {d->entrance, d->entranceRotation};
+}
+int CoopStation::checkpoint_marker() {
+    const int story = story_index();
+    if (story < 2) return -1;
+    // The playable entrance remains available before the first authored checkpoint.
+    auto next = d->checkpoints.lower_bound(story);
+    return next == d->checkpoints.begin() ? 0 : std::prev(next)->first + 1;
 }
 int CoopStation::expected_story() const { return d->expectedStory; }
 int CoopStation::story_index() {
@@ -1695,7 +2060,7 @@ void CoopStation::witness_death(const std::string &enemyKey,const std::string &v
     int hide=0;
     if(hidden){
         float nearest=1.25f;
-        for(auto& area:d->hidingAreas){
+        for(auto& [key,area]:d->hidingAreas){
             auto col=area.collider.get();
             if(!unity.alive(col) || !property(col,"get_enabled"))continue;
             auto closest=unity.call(col,"ClosestPoint","UnityEngine.Vector3",{&position});
@@ -1880,6 +2245,105 @@ bool probeSpawn(Vec3 anchor, const CapsuleShape &capsule, Obj player, Vec3 &stan
     return false;
 }
 } // namespace
+CoverPose CoopStation::local_cover(float feetOffset) {
+    if(!valid())return {};
+    auto player=d->player.get();const int state=integer(player,"State");
+    auto camera=unity.transform(unity.call(player,"get_PlayerCamera"));
+    if(!unity.alive(camera))return {};
+    // InsideProcess parents the camera before its first yield. CurrentWardrobe
+    // is assigned only after the entry animation has completed.
+    auto parent=unity.call(camera,"get_parent");
+    std::string id;
+    if(auto key=d->coverCameraKeys.find(parent);key!=d->coverCameraKeys.end())id=key->second;
+    else if(state==3||state==4){
+        auto key=d->hideKeys.find(unity.field(player,"CurrentWardrobe"));
+        if(key!=d->hideKeys.end())id=key->second;
+    }
+    if(id.empty())return {};
+    auto& area=d->hidingAreas.at(id);auto cover=area.script.get();
+    // The native entry moves the camera rig; the standing collider can stay outside the furniture.
+    auto feet=pos(camera);feet.y=pos(d->playerTransform.get()).y+feetOffset;
+    bool inside=property(cover,"get_Inside");
+    auto anim=area.animation.get(),name=unity.string_new(inside?"Enter":"Exit");
+    auto motion=unity.call(anim,"get_Item","System.String",{name});
+    bool playing=unity.value<bool>(unity.call(anim,"IsPlaying","System.String",{name}));
+    float seconds=unity.value<float>(unity.call(motion,playing?"get_time":"get_length"));
+    Quat view=rot(unity.field(cover,"CameraRoot"));
+    return {id,feet,inside,std::clamp(seconds,0.f,15.f),rig::yaw(view)};
+}
+bool CoopStation::cover_in_reach(const CoverPose& pose,Vec3 actor){
+    auto found=d->hidingAreas.find(pose.key);
+    if(found==d->hidingAreas.end() || !unity.alive(found->second.exit.get()) ||
+       !active(unity.go(found->second.script.get())) || boolean(found->second.script.get(),"Closed"))return false;
+    const auto exit=pos(found->second.exit.get());
+    const float interaction=unity.value<float>(unity.field(found->second.script.get(),"InteractDistance"),3.f);
+    const float range=std::clamp(interaction+2.f,3.f,6.f);
+    return dist(actor,exit)<=range && dist(pose.feet,exit)<=range;
+}
+int CoopStation::cover_type(const std::string& key)const{
+    auto area=d->hidingAreas.find(key);return area==d->hidingAreas.end()?0:area->second.type;
+}
+void CoopStation::leave_rejected_cover(const std::string& key){
+    if(key.empty()||!valid())return;
+    auto p=d->player.get(),cover=unity.field(p,"CurrentWardrobe");
+    auto found=d->hideKeys.find(cover);
+    if(found==d->hideKeys.end()||found->second!=key)return;
+    // Wait until the genuine entry coroutine relinquishes the player's camera.
+    if(integer(p,"State")==4 && property(cover,"get_Inside"))
+        unity.call(cover,"TryWardrobe","PlayerHandler",{p});
+}
+void CoopStation::present_covers(const std::map<std::string,CoverPose>& states){
+    if(!valid())return;
+    if(states.empty()&&d->remoteCovers.empty())return;
+    const auto local=local_cover(0);
+    for(const auto& [key,area]:d->hidingAreas){
+        auto next=states.find(key);auto prev=d->remoteCovers.find(key);
+        if(next==states.end()&&prev==d->remoteCovers.end())continue;
+        if(key==local.key){d->remoteCovers.erase(key);continue;}
+        const bool inside=next!=states.end()&&next->second.inside;
+        const bool wasInside=prev!=d->remoteCovers.end()&&prev->second;
+        if((inside!=wasInside || (next!=states.end()&&prev==d->remoteCovers.end()))&&unity.alive(area.animation.get())){
+            auto anim=area.animation.get(),name=unity.string_new(inside?"Enter":"Exit");
+            unity.call(anim,"Play","System.String",{name});
+            if(next!=states.end()){
+                auto clip=unity.call(anim,"get_Item","System.String",{name});
+                float seconds=std::clamp(next->second.clipTime,0.f,std::max(0.f,unity.value<float>(unity.call(clip,"get_length"))));
+                unity.call(clip,"set_time","System.Single",{&seconds});
+                unity.call(anim,"Sample");
+            }
+        }
+        if(next==states.end())d->remoteCovers.erase(key);else d->remoteCovers[key]=inside;
+    }
+}
+void CoopStation::guard_local_spawn(double until){d->protectedUntil=until;}
+bool CoopStation::safe_spawn(Vec3& position,Quat& facing){
+    if(!valid()||!d->host)return false;
+    std::vector<EnemyClearance> enemies;
+    for(const auto* item:d->enemies)if(active(item->object.get()))
+        enemies.push_back({pos(item->transform.get()),item->reach.radius});
+    std::vector<std::pair<Vec3,Quat>> markers;
+    auto before=d->checkpoints.lower_bound(story_index());
+    while(before!=d->checkpoints.begin())markers.push_back((--before)->second);
+    markers.emplace_back(d->entrance,d->entranceRotation);
+    auto check=[&](Vec3 candidate,Quat rotation){
+        if(!safeFromEnemies(candidate,enemies))return false;
+        Vec3 grounded;
+        if(!probeSpawn(candidate,d->standing,d->playerTransform.get(),grounded)||!safeFromEnemies(grounded,enemies))
+            return false;
+        position=grounded;facing=rotation;return true;
+    };
+    for(const auto& [point,rotation]:markers)if(check(point,rotation))return true;
+    // If all earned points are camped, search their connected, unobstructed surroundings.
+    for(const auto& [point,rotation]:markers)for(float radius:{5.f,9.f,13.f}){
+        for(int i=0;i<8;++i){
+            float angle=i*.7853981634f;
+            Vec3 candidate{point.x+radius*std::cos(angle),point.y,point.z+radius*std::sin(angle)};
+            if(safeFromEnemies(candidate,enemies) && lineClear(point,candidate,nullptr,d->playerTransform.get())
+               && check(candidate,rotation))return true;
+        }
+    }
+    return false;
+}
 void CoopStation::end_death_effect() {
     if (d->deathPresentation) {
         release_death_camera();
@@ -1898,7 +2362,7 @@ void CoopStation::end_death_effect() {
     d->deathClock.reset();
     d->screamLight.end();
 }
-bool CoopStation::respawn(Vec3 position, Quat rotation) {
+bool CoopStation::respawn(Vec3 position, Quat rotation,bool joinFallback) {
     if (!valid())
         return false;
     Obj player = d->player.get(), t = d->playerTransform.get(), controller = d->controller.get();
@@ -1906,7 +2370,7 @@ bool CoopStation::respawn(Vec3 position, Quat rotation) {
     auto measured = bodyShape(collider, t);
     d->standing.rememberStanding(measured);
     Vec3 safe;
-    if (!probeSpawn(position, d->standing, t, safe) && !probeSpawn(d->entrance, d->standing, t, safe)) {
+    if (!probeSpawn(position, d->standing, t, safe) && (!joinFallback||!probeSpawn(d->entrance, d->standing, t, safe))) {
         unity.note("CASE co-op respawn: no clear grounded capsule at checkpoint or entrance");
         return false;
     }
@@ -1954,6 +2418,8 @@ bool CoopStation::respawn(Vec3 position, Quat rotation) {
     return true;
 }
 bool CoopStation::using_keypad() {
+    for(auto door:d->tumblers)
+        if(property(door->script.get(),"get_LockMode"))return true;
     for(auto door:d->puzzles)
         if(property(door->script.get(),"get_LockMode"))return true;
     return false;
@@ -1977,6 +2443,27 @@ CoopStation::json CoopStation::diagnostics() {
                                             ? int(boolean(script, "_isKillProcess"))
                                             : unity.value<int>(unity.call(script, "get_StateEx"), -1)}};
     }
+    // Fingerprint what this scene actually rendered, once per diagnostics window.
+    // Door state corrections run continuously; QA can compare four settled clients
+    // without emitting the full directory of station paths on every phone.
+    std::uint32_t doorHash=2166136261u;
+    int doorCount=0, movingDoors=0;
+    json controlDoor=nullptr;
+    for (const auto &[key,item]:d->items) {
+        if(item.kind!=Kind::door || !unity.alive(item.script.get())) continue;
+        int pose=integer(item.script.get(),"_currentState");
+        bool locked=property(item.script.get(),"get_DoorClosed");
+        bool moving=property(item.doorAnimation.get(),"get_isPlaying");
+        for(unsigned char byte:key) doorHash=(doorHash^byte)*16777619u;
+        doorHash=(doorHash^(unsigned(pose+1)*2+locked))*16777619u;
+        ++doorCount;
+        movingDoors+=moving;
+        if(item.clue.id) {
+            auto q=unity.value<Quat>(unity.call(item.transform.get(),"get_localRotation"));
+            controlDoor={{"pose",pose},{"locked",locked},{"revision",item.doorAuthority.revision},
+                         {"moving",moving},{"hinge",as_json(q)}};
+        }
+    }
     std::string keypad;
     for (auto door : d->puzzles)
         if (property(door->script.get(), "get_LockMode")) {
@@ -1986,14 +2473,21 @@ CoopStation::json CoopStation::diagnostics() {
     auto camera = unity.transform(unity.call(d->player.get(), "get_PlayerCamera"));
     bool playerCamera = unity.alive(camera) && unity.value<bool>(unity.call(
         camera, "IsChildOf", "UnityEngine.Transform", {d->playerTransform.get()}));
+    auto current=unity.field(d->interaction.get(),"m_CurrentCrosshairInteractable");
+    if(!current)current=unity.field(d->interaction.get(),"m_CurrentInteractable");
+    auto aimed=d->hideKeys.find(current);
+    const auto cover=local_cover(0);
     json gearBindings=json::array();
     for(const auto& cached:d->gearClips)gearBindings.push_back(unity.alive(cached.get())?unity.text(unity.call(cached.get(),"get_name")):"");
     return {{"audio",{{"gearClips",std::move(gearBindings)},{"skipped",d->rejectedAudio},{"lastSkipped",d->lastRejected},
             {"seq",d->host?d->sounds.last:d->heard.last},{"played",d->audio.played},{"occluded",d->audio.occluded},
-            {"reflections",d->audio.reflections},{"sampleScheduled",d->audio.scheduledReflections},{"rooms",d->audio.room_count()},{"roomBoxes",d->audio.volumeCount},
+            {"reflections",d->audio.reflections},{"sampleScheduled",0},{"framePlayedReflections",d->audio.playedReflections},{"rooms",d->audio.room_count()},{"roomBoxes",d->audio.volumeCount},
             {"reflectionGain",d->audio.lastReflectionGain},{"reflectionDelayMs",1000*d->audio.lastReflectionDelay},{"exhaustedVoices",d->audio.dropped},{"missed",d->heard.missed},
             {"expired",d->heard.expired},{"footstepCatalog",d->footSounds.size()},{"playedByKind",d->heardKinds},{"last",d->lastHeard}}},
-            {"localKeypad", keypad},{"lastScreamer",d->lastScreamer}, {"cameraAlive", unity.alive(camera)},
+            {"localKeypad",keypad},{"doors",{{"count",doorCount},{"hash",doorHash},{"moving",movingDoors},{"control",controlDoor}}},
+            {"doorCorrections",d->doorCorrections},{"lastDoorAction",d->lastDoorAction},{"lastDoorRequest",d->lastDoorRequest},{"lastDoorDenial",d->lastDoorDenial},{"lastMechanismRequest",d->lastMechanismRequest},{"lastMechanismDenial",d->lastMechanismDenial},{"lastScreamer",d->lastScreamer}, {"cameraAlive", unity.alive(camera)},
+            {"playerPosition", as_json(pos(d->playerTransform.get()))}, {"view", as_json(rot(camera))},
+            {"cover",cover.key},{"aimedCover",aimed==d->hideKeys.end()?std::string():aimed->second},
             {"cameraOnPlayer", playerCamera},
             {"controllerOn", property(d->controller.get(), "get_enabled")},
             {"controls", property(d->controller.get(), "get_ControlsEnabled")},
@@ -2006,10 +2500,13 @@ CoopStation::json CoopStation::diagnostics() {
             {"enemies", std::move(enemies)}};
 }
 void CoopStation::target(const std::map<std::string, Vec3> &activePlayers, const std::string &local,
-                         const std::map<std::string, Vec3> &hiding) {
+                         const std::map<std::string, Vec3> &hiding, const std::map<std::string,std::string>& coverKeys,
+                         const std::set<std::string>& protectedActors) {
     if (!valid() || !d->host)
         return;
     d->campaign.retain_actors(activePlayers,hiding);
+    auto searchable=hiding;
+    for(const auto& id:protectedActors)searchable.erase(id);
     for (auto &record : d->triggers) {
         auto &trigger = record.second;
         if (!active(unity.go(trigger.script.get())) || !unity.alive(d->playerCollider.get())) {
@@ -2049,6 +2546,7 @@ void CoopStation::target(const std::map<std::string, Vec3> &activePlayers, const
         auto s = item.script.get();
         if (item.kind != Kind::enemy)
             continue;
+        auto previousTarget=std::move(item.target);
         item.target.clear();
         updateReach(item);
         if (!active(item.object.get()) || !property(s, "get_isActiveAndEnabled"))
@@ -2056,7 +2554,7 @@ void CoopStation::target(const std::map<std::string, Vec3> &activePlayers, const
         bool owl = item.type == "Owl";
         int state = owl ? -1 : unity.value<int>(unity.call(s, "get_StateEx"), -1);
         if (!owl)
-            wardrobeSearch(item, state, d->searchName.get(), hiding, d->kills);
+            wardrobeSearch(item, state, d->searchName.get(), searchable, coverKeys, d->hideKeys, d->kills);
         if (state == 5 || state == 6 || state == 7 || (!owl && boolean(s, "_isJumpProcess")))
             continue;
         bool sees = owl ? boolean(s, "CanSeePlayer") : property(s, "get_CanSee"),
@@ -2073,6 +2571,7 @@ void CoopStation::target(const std::map<std::string, Vec3> &activePlayers, const
         Vec3 goal{};
         float best = range;
         for (const auto &entry : activePlayers) {
+            if(protectedActors.count(entry.first))continue;
             auto pawn = entry.second;
             float distance = dist(enemy, pawn);
             if (distance > best || std::abs(enemy.y - pawn.y) > 2.25f)
@@ -2108,8 +2607,14 @@ void CoopStation::target(const std::map<std::string, Vec3> &activePlayers, const
             goal = entry.second;
             best = distance;
         }
-        if (chosen.empty())
+        if (chosen.empty()){
+            if(!previousTarget.empty() &&
+               clearLostChase(state,activePlayers.count(previousTarget)&&!protectedActors.count(previousTarget),false)){
+                int patrol=2;
+                unity.call(s,"set_StateEx","AnimatronicState",{&patrol});
+            }
             continue;
+        }
         item.target = chosen;
         if (chosenSeen && item.reach.encounter(best, now()))
             d->kills.emplace(chosen, item.key);

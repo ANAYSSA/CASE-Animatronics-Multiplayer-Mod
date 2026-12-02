@@ -17,7 +17,7 @@ const char* roles[]={"Patrol","Security","Officer","Investigator"};
 struct Detective::Model {
     struct Clip{uint32_t count{};float duration{};size_t offset{},rigStart{};};
     std::vector<Clip> clips;
-    float standingHeight{},heel{};
+    float standingHeight{},heel{},crouchMiddleY{},crouchMaxX{};
     std::vector<Vec2> uv;
     std::vector<int32_t> indices;
     std::vector<uint8_t> frames;
@@ -48,6 +48,18 @@ struct Detective::Model {
         }
         standingHeight=(top-bottom)*.001f;heel=bottom*.001f;
         if(standingHeight<1 || standingHeight>2.5f)throw std::runtime_error("invalid character standing height");
+        if(clips.size()>3){
+            int16_t ymin=32767,ymax=-32768,xmax=-32768;
+            const auto& crouch=clips[3];
+            for(size_t frame=0;frame<crouch.count;++frame){
+                const auto* vertices=frames.data()+crouch.offset+frame*n*9;
+                for(size_t i=0;i<n;i++){
+                    int16_t xy[2];memcpy(xy,vertices+i*6,sizeof(xy));
+                    ymin=std::min(ymin,xy[1]);ymax=std::max(ymax,xy[1]);xmax=std::max(xmax,xy[0]);
+                }
+            }
+            crouchMiddleY=(ymin+ymax)*.0005f;crouchMaxX=xmax*.001f;
+        }
         auto shader=u.stat(u.core("Shader"),"Find","System.String",{u.string_new("Standard")});
         if(!shader)shader=u.stat(u.core("Shader"),"Find","System.String",{u.string_new("Mobile/Diffuse")});
         if(!shader)throw std::runtime_error("CASE diffuse shader missing");
@@ -158,9 +170,9 @@ void Detective::update(const std::string& directory,int style,const std::string&
         }
     }
     if(!root.id||!model)return;
-    bool visible=!pose.hidden||pose.dead;
-    if(shown!=int(visible)){u.active(root.get(),visible);shown=int(visible);}
-    if(!visible){gear.hideSurface();return;}
+    // Let the furniture occlude the body. A floating name would show above the tabletop.
+    bool labelVisible=!pose.hidden||pose.dead;
+    if(shown!=int(labelVisible)){u.active(u.go(plateTransform.get()),labelVisible);shown=int(labelVisible);}
     if(nickname!=name){
         auto display=name;std::replace(display.begin(),display.end(),'<','(');std::replace(display.begin(),display.end(),'>',')');
         u.call(label.get(),"set_text","System.String",{u.string_new(display.c_str())});nickname=name;
@@ -168,17 +180,28 @@ void Detective::update(const std::string& directory,int style,const std::string&
     auto rt=transform.get();
     // Use the sender's actual capsule dimensions. The station pivot is above its feet
     // and its authored standing capsule is 2.4 units tall in both game versions.
-    bool crouched=pose.height<2.f;
+    bool crouched=pose.underTable||pose.height<2.f;
     float scale=(crouched?2.4f:pose.height)/model->standingHeight;
     if(std::abs(currentScale-scale)>.005f){
         currentScale=scale;Vec3 uniform{scale,scale,scale};
         u.call(rt,"set_localScale","UnityEngine.Vector3",{&uniform});
 
     }
-    Vec3 feet=pose.feet;feet.y-=model->heel*scale;
+    const bool curled=pose.underTable&&!pose.dead&&model->clips.size()>3;
+    if(coverSampleAt<0||generation!=pose.generation)coverRoll=curled?1.f:0.f;
+    const float step=std::clamp(float(time-coverSampleAt)*3.f,0.f,1.f);
+    coverRoll+=std::clamp(float(curled)-coverRoll,-step,step);coverSampleAt=time;
+    Vec3 feet=pose.feet;
     const auto& rotation=pose.rotation;
     float yaw=pose.bodyYaw;
-    Quat body{0,std::sin(yaw/2),0,std::cos(yaw/2)};
+    Quat body=rig::aroundY(yaw);
+    // A crouching detective is still ~1.9 station units tall. In a low desk bay,
+    // tuck the same bent limbs on their side along the desktop, keeping them grounded.
+    const float angle=1.5707963268f*coverRoll,roll=std::sin(angle);
+    const float sideways=-model->crouchMiddleY*scale*roll;
+    feet.x+=std::cos(yaw)*sideways;feet.z-=std::sin(yaw)*sideways;
+    feet.y+=scale*(roll*model->crouchMaxX-std::cos(angle)*model->heel);
+    body=rig::multiply(body,Quat{0,0,-std::sin(angle*.5f),std::cos(angle*.5f)});
     u.call(rt,"set_position","UnityEngine.Vector3",{&feet});
     u.call(rt,"set_rotation","UnityEngine.Quaternion",{&body});
     u.call(plateTransform.get(),"set_rotation","UnityEngine.Quaternion",{&cameraLook});
@@ -191,7 +214,7 @@ void Detective::update(const std::string& directory,int style,const std::string&
     if(model->clips.size()==7){
         if(pose.dead){clip=5;once=true;}
         else if(time-riseAt<model->clips[6].duration){clip=6;once=true;}
-        else if(interaction.active(time,model->clips[4].duration)){clip=4;once=true;}
+        else if(!pose.hidden&&interaction.active(time,model->clips[4].duration)){clip=4;once=true;}
         else if(crouched){clip=3;}
     }
     const auto& c=model->clips[clip];

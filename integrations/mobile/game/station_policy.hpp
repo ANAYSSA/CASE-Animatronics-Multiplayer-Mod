@@ -16,6 +16,14 @@ inline std::string pickupIdentity(const std::string &type, std::string name, con
         name.resize(name.size() - clone.size());
     return type + "/" + name;
 }
+class BreakerRequest {
+  public:
+    void activate(double now) { until = now + 3.; }
+    void acknowledge(bool powered) { if (powered) until = 0; }
+    bool pending(double now) const { return now < until; }
+  private:
+    double until{};
+};
 class PickupClaim {
   public:
     bool available() const { return !done && deadline == 0; }

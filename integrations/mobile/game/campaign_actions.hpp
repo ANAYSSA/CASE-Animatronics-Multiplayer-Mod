@@ -18,7 +18,7 @@ class CampaignActions {
     void retain_actors(const std::map<std::string, Vec3> &living, const std::map<std::string, Vec3> &hiding);
     void frame(int stage, double now);
     json capture(int stage, double now);
-    void apply(const json &, int stage, double now);
+    void apply(const json &, int stage, double now, bool restoreHost = false);
     json intents(int stage, double now);
     bool accept(const json &, const std::string &actor, Vec3 pos, int stage, double now, const Reach &,
                 const Advance &);

@@ -16,7 +16,8 @@ class Detective {
     ActionClock interaction;
     bool wasDead{};
     double clipStart{},transition{},fallAt{},riseAt{-1000},lastMeshTime{-1000};
-    float currentScale{},nameplateY{-1000.f};
+    float currentScale{},nameplateY{-1000.f},coverRoll{};
+    double coverSampleAt{-1.};
     std::vector<Vec3> blendVertices,blendNormals;
     std::string nickname;
 public:

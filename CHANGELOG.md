@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0-alpha.3 — Four-player station
+
+- Send door poses, locks, hinge orientation and interaction revisions from the host. Replicate both randomized code clues. Validate keypad submissions against the room's code.
+- Let a guest activate the station power panel. The host confirms the breaker and advances the shared objective. Preserve its story callback during a shared restore.
+- Reserve hiding places per detective and track the physical cover pose. Choose grounded spawn points with enemy clearance, give returned players five seconds of protection and retain other players' pursuits.
+- Keep a room checkpoint with the station objects and story. The pause menu offers individual returns for guests and a confirmed shared restore for the host. Drop inputs from a prior run after a restore.
+- Add the room roster, selected portraits, death counts, event history, host controls and measured connection diagnostics to the original pause menu. Compatible peers periodically receive a complete station snapshot.
+- Play room reflections from the normal Unity frame callback when their delay expires. A four-player Android emulator run exposed a freeze in the earlier delayed-audio call.
+- Package Android 1.71 (107) and iOS 1.0.6 (16). [Four-player verification and limitations](docs/four-player-testing.md)
+
 ## 0.2.0-alpha.2 — Mobile co-op (RC9)
 
 - Separate presentation frames from LAN updates. Buffer timestamped remote movement and blend seven detective clips, including crouch, interaction, fall and recovery.

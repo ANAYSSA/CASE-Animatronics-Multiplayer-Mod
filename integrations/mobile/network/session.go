@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/json"
 	"errors"
 	"net"
 	"sort"
@@ -55,19 +56,29 @@ type event struct {
 	Connection uint64 `json:"connection,omitempty"`
 }
 type request struct {
-	Op, Name, Room, Password, Address, Data string
-	Membership                              *uint64
-	Port                                    *int
-	Players                                 int
-	Started, Locked, Brief                  bool
+	LocalWorldDifferences *int
+	FPS, TickHz           *float64
+
+	Op, Name, Room, Password, Address, Data, Player string
+	PanelSample                                     *roomSample
+	Membership                                      *uint64
+	Port                                            *int
+	Players                                         int
+	Started, Locked, Brief                          bool
 }
 type reply struct {
+	LocalWorldDifferences *int     `json:"localWorldDifferences,omitempty"`
+	FPS                   *float64 `json:"fps,omitempty"`
+	TickHz                *float64 `json:"tickHz,omitempty"`
+
 	OK      bool      `json:"ok"`
 	Error   string    `json:"error,omitempty"`
 	State   *snapshot `json:"state,omitempty"`
 	Metrics *metrics  `json:"metrics,omitempty"`
+	Panel   *roomView `json:"panel,omitempty"`
 }
 type session struct {
+	panel                                                                 roomPanel
 	mu                                                                    sync.Mutex
 	epoch, scan, membership, worldMembership                              uint64
 	fencedWorld                                                           bool
@@ -95,6 +106,7 @@ func newSession() *session {
 }
 func (s *session) resetLocked() {
 	s.epoch++
+	s.panel = newRoomPanel()
 	s.scan++
 	s.scanUntil = time.Time{}
 	if s.listener != nil {
@@ -213,6 +225,9 @@ func (s *session) call(r request) reply {
 	if s.closed {
 		return reply{Error: "Session is closed"}
 	}
+	if r.Op == "panel" {
+		return reply{OK: true, Panel: s.panelViewLocked(), Metrics: s.metricsLocked(), FPS: s.panel.fps, TickHz: s.panel.tickHz, LocalWorldDifferences: s.panel.localWorldDifferences}
+	}
 	if r.Op == "metrics" {
 		return reply{OK: true, Metrics: s.metricsLocked()}
 	}
@@ -229,6 +244,28 @@ func (s *session) operate(r request) error {
 		port = *r.Port
 	}
 	switch r.Op {
+	case "localPanelMetrics":
+		s.panel.localWorldDifferences = r.LocalWorldDifferences
+		s.panel.fps = r.FPS
+		s.panel.tickHz = r.TickHz
+		return nil
+	case "checkpointNotice":
+		if s.listener == nil {
+			return errors.New("Только для ведущего")
+		}
+		switch r.Name {
+		case "restored":
+			s.panel.log("Общая контрольная точка загружена")
+		case "fallback":
+			s.panel.log("Контрольная точка недоступна. Восстанавливаем предыдущий ход игры")
+		case "restoredPrevious":
+			s.panel.log("Восстановлен ход игры до загрузки контрольной точки")
+		case "failed":
+			s.panel.log("Восстановление не удалось. Комната продолжает игру с текущей сцены")
+		}
+		return nil
+	case "kick":
+		return s.kick(r.Player)
 	case "host", "join":
 		name := strings.TrimSpace(r.Name)
 		room := strings.TrimSpace(r.Room)
@@ -250,6 +287,8 @@ func (s *session) operate(r request) error {
 			}
 			s.listener = listener
 			s.roomID = id
+			s.panel.opened = time.Now()
+			s.panel.log(name + " создал(а) комнату")
 			s.localID = "host"
 			s.room = room
 			s.name = name
@@ -285,6 +324,8 @@ func (s *session) operate(r request) error {
 		}
 		s.clients = make(map[*peer]bool)
 		s.players = make(map[string]person)
+		s.panel.guest = nil
+		s.panel.queried = time.Time{}
 		s.beginDialLocked()
 	case "leave":
 		s.resetLocked()
@@ -333,6 +374,7 @@ func (s *session) operate(r request) error {
 		}
 		s.fencedWorld = r.Membership != nil
 		s.worldMembership = s.membership
+		s.observePanel(r.PanelSample)
 		s.latest = r.Data
 		s.hasWorld = true
 		s.broadcast(packet(world, r.Data), nil)
@@ -392,6 +434,16 @@ func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
 		s.mu.Unlock()
 		return
 	}
+	if s.panel.kicked[id] {
+		s.mu.Unlock()
+		writePacket(p.conn, packet(reject, "kicked"))
+		return
+	}
+	if _, known := s.players[id]; known {
+		s.panel.log(name + " восстановил(а) связь")
+	} else {
+		s.panel.log(name + " в комнате")
+	}
 	for old := range s.clients {
 		if old.id == id {
 			old.id = ""
@@ -426,6 +478,12 @@ func (s *session) hostPeer(p *peer, epoch uint64, roomID, secret string) {
 		valid := s.epoch == epoch && p.id == id
 		if valid {
 			switch {
+			case s.panel.kicked[id]:
+				// The writer will deliver the reason and close the socket.
+			case k == input && s.started && b == udpCapability && p.extended.Load():
+				p.startUDP("", true)
+			case k == input && s.started && b == panelQuery:
+				s.sendPanel(p)
 			case k == input && s.started && b == capabilities:
 				p.extended.Store(true)
 				p.queue(packet(capabilityAck, ""))
@@ -466,6 +524,7 @@ func (s *session) disconnected(p *peer, epoch uint64, reason string) {
 	if s.listener != nil {
 		if m, ok := s.players[p.id]; ok {
 			m.Online = false
+			s.panel.log(m.Name + " отключился(лась)")
 			s.membership++
 			s.players[p.id] = m
 			s.broadcast(memberFrame(m), nil)
@@ -539,6 +598,9 @@ func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.Priv
 	}
 	if k == reject {
 		reason = "Вход отклонён. Проверьте пароль"
+		if b == "kicked" {
+			reason = "Ведущий исключил вас из этой комнаты"
+		}
 		return
 	}
 	f := strings.Split(b, "\x00")
@@ -577,20 +639,35 @@ func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.Priv
 		valid := s.epoch == epoch
 		if valid {
 			switch k {
+			case reject:
+				if b == "kicked" {
+					reason = "Ведущий исключил вас из этой комнаты"
+				}
+				valid = false
+			case roomDetails:
+				var v roomView
+				valid = !s.panel.queried.IsZero() && json.Unmarshal([]byte(b), &v) == nil && v.Protocol == 1
+				if valid {
+					s.panel.guest = &v
+				}
+			case udpOffer:
+				if s.started && p.udpRequested {
+					p.startUDP(b, false)
+				}
 			case capabilityAck:
 				valid = s.started && b == ""
 				if valid {
 					p.extended.Store(true)
+					if !p.udpRequested {
+						p.udpRequested = true
+						p.queue(packet(input, udpCapability))
+					}
 					p.probe(time.Now())
 				}
 			case ping, pong:
 				valid = p.echo(k, b)
 			case worldDelta:
-				delta, err := decodeWorldDelta([]byte(s.latest), []byte(b))
-				valid = p.extended.Load() && s.hasWorld && err == nil && utf8.Valid(delta) && s.receiveHostLocked(world, string(delta))
-				if valid {
-					p.deltas.Add(1)
-				}
+				valid = s.receiveDeltaLocked(p, b)
 			default:
 				valid = s.receiveHostLocked(k, b)
 			}
@@ -601,6 +678,29 @@ func (s *session) dial(epoch uint64, address, name, secret string, key *rsa.Priv
 		}
 	}
 }
+
+// A failed baseline must never enter the game. The sender periodically sends an
+// independent full snapshot, so the player can stay in the same authenticated room.
+func (s *session) receiveDeltaLocked(p *peer, b string) bool {
+	if !p.extended.Load() || !s.started {
+		return false
+	}
+	if !s.hasWorld {
+		return true
+	}
+	next, err := decodeWorldDelta([]byte(s.latest), []byte(b))
+	if err != nil || !utf8.Valid(next) {
+		s.worldEvent = false
+		s.hasWorld = false
+		return true
+	}
+	if !s.receiveHostLocked(world, string(next)) {
+		return false
+	}
+	p.deltas.Add(1)
+	return true
+}
+
 func (s *session) dialFailure(epoch uint64, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

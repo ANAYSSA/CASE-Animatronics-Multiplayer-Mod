@@ -3,9 +3,11 @@
 #include "coop_station.hpp"
 #include "detective.hpp"
 #include "entry.hpp"
+#include "pause_entry.hpp"
 #include "pose_playback.hpp"
 #include "life_ticket.hpp"
 #include "recovery_policy.hpp"
+#include "room_checkpoint.hpp"
 #include "station_frame_rate.hpp"
 #include "station_beam.hpp"
 #include "vendor/json.hpp"
@@ -20,6 +22,7 @@ namespace {
 uint64_t session(){static const uint64_t handle=case_net_new();return handle;}
 std::atomic<int> selected{0}, needsRespawn{0};
 std::atomic<bool> wantsRespawn{false},retryLaunch{false},stationReady{false},canSkip{false},skipRequested{false};
+std::atomic<bool> pauseRecover{false}, checkpointAvailable{false};
 using FrameReader = int (*)();
 FrameReader frameTargetReader{};
 double clockTime(){using namespace std::chrono;return duration<double>(steady_clock::now().time_since_epoch()).count();}
@@ -48,10 +51,14 @@ struct Actor : LifeTicket {
     float bodyYaw{};
     GearState gear{};
     float feetOffset{-1.04f},height{2.4f};
-    std::string killer;
+    std::string killer,deniedCover;
+    CoverPose cover;
+    RespawnGrace grace;
     Vec3 spawnAt{};Quat spawnFacing{};
     bool moving{},running{},hidden{},ackCapable{};
     Json encode()const{Json result={{"p",xyz(position)},{"q",xyzw(rotation)},{"a",outfit},{"m",moving},{"r",running},{"h",hidden},{"d",dead},{"g",generation},{"pending",pending},{"ack",true},{"foot",feetOffset},{"height",height},{"cause",killer},{"story",story},{"gesture",gesture}};
+        if(!cover.key.empty())result["cover"]={{"key",cover.key},{"feet",xyz(cover.feet)},{"inside",cover.inside},{"time",cover.clipTime}};
+        if(!deniedCover.empty())result["deniedCover"]=deniedCover;
         if(pending){result["spawn"]=xyz(spawnAt);result["spawnQ"]=xyzw(spawnFacing);}
         result["bodyYaw"]=bodyYaw;result["tabletHeld"]=gear.tabletHeld;result["switch"]=gear.torchSwitch;
         result["gear"]=(gear.torchHeld?1:0)|(gear.torchOn?2:0)|(gear.tabletUp?4:0)|(gear.usingLock?8:0);
@@ -100,6 +107,17 @@ struct Actor : LifeTicket {
         auto a=j.value("a",0);if(a<0||a>3)return false;
         float f=j.value("foot",-1.04f),h=j.value("height",2.4f);
         if(!std::isfinite(f)||!std::isfinite(h)||std::abs(f)>4||h<.3f||h>4.f)return false;
+        CoverPose next;
+        if(auto c=j.find("cover");c!=j.end()){
+            if(!c->is_object()||!c->contains("key")||!(*c)["key"].is_string()||
+               !c->contains("feet")||!tuple((*c)["feet"],3,10000)||!c->contains("inside")||!(*c)["inside"].is_boolean())return false;
+            next.key=(*c)["key"].get<std::string>();
+            if(next.key.empty()||next.key.size()>512)return false;
+            auto time=c->find("time");
+            if(time!=c->end()&&(!time->is_number()||time->get<double>()<0||time->get<double>()>15))return false;
+            next.feet=vec((*c)["feet"]);next.inside=(*c)["inside"].get<bool>();next.clipTime=c->value("time",0.f);
+        }
+        cover=std::move(next);
         gear=equipment;bodyYaw=yaw;step=sequence;stepClip=clip;
         rotation=q;position=vec(j["p"]);outfit=a;feetOffset=f;height=h;
         story=j.value("story",-1);ackCapable=j.value("ack",false);gesture=j.value("gesture",0);moving=j.value("m",false);running=j.value("r",false);hidden=j.value("h",false);return true;
@@ -108,13 +126,20 @@ struct Actor : LifeTicket {
 class Match {
     Entry entry;
     CoopStation scene;
+    PauseEntry pauseEntry;
+    Json lastPanelSample;
     GearSource gearSource;
     StationBeam stationBeam;
     Ref own,controller,capsule;
-    Ref retiringPlayer;
+    Ref retiringPlayer, lastAppliedPlayer;
     std::string roomId;
     bool reloading{},capRequested{};
     StoryRecovery storyRecovery;
+    RoomCheckpoint checkpoint;
+    bool sendInput(Json command){
+        command["run"]=checkpoint.run;
+        return send("command",command);
+    }
     StationFrameRate frameBudget;
     int authoritativeStory{-1};
     double lastPublished{},lastPose{},nextDiagnostic{},stationElapsed{},netElapsed{};
@@ -124,6 +149,7 @@ class Match {
     Json sentWorld,sentPose;
     std::map<std::string,PosePlayback> playback;
     std::map<std::string,Actor> actors;
+    CoverReservations seats;
     std::map<std::string,std::unique_ptr<Detective>> bodies;
     std::map<std::string,std::string> roster,displayNames;
     std::map<std::string,uint64_t> connections;
@@ -135,11 +161,13 @@ class Match {
     int generation{},launchAttempts{},interactionCount{};
     double retryAt{},lastPlacementAttempt{},nextAcknowledge{};
     void reset(){
+        pauseEntry.clear();lastPanelSample=nullptr;
+        checkpointAvailable=false;pauseRecover=false;
         frameBudget.release();
         if(gated && unity.alive(controller.get())){
             bool yes=true;unity.call(controller.get(),"StateControls","System.Boolean",{&yes});
         }
-        stationBeam.clear();bodies.clear();actors.clear();gearSource.clear();scene.clear();own.reset();controller.reset();capsule.reset();generation=interactionCount=0;gated=false;
+        stationBeam.clear();bodies.clear();actors.clear();seats={};gearSource.clear();scene.clear();own.reset();controller.reset();capsule.reset();generation=interactionCount=0;gated=false;
         playback.clear();connections.clear();publishedMembership=clientConnection=0;retiringPlayer.reset();capRequested=false;reloading=false;
         sentWorld=nullptr;sentPose=nullptr;lastPublished=lastPose=nextDiagnostic=0;unityFrameStart=-1;
         publishedRevision=appliedRevision=skippedRevisions=0;lastPlacementAttempt=nextAcknowledge=0;lastSampledFrame=-1;frameTimes.clear();stationElapsed=netElapsed=0;netTicks=0;authoritativeStory=-1;
@@ -187,6 +215,8 @@ class Match {
         // PlayerState literals in the supported station builds (verified against metadata).
         int state=u.value<int>(u.field(own.get(),"State"));
         me.hidden=state==3||state==4;
+        me.cover=scene.local_cover(me.feetOffset);
+        if(!me.cover.key.empty()){me.hidden=true;me.bodyYaw=me.cover.bodyYaw;}
         me.story=scene.story_index();me.gesture=interactionCount;
         return me;
     }
@@ -209,7 +239,7 @@ class Match {
         if(me.needsPlacement(generation)){
             if(now-lastPlacementAttempt<.25)return;
             lastPlacementAttempt=now;
-            if(!scene.respawn(me.pending?me.spawnAt:me.position,me.pending?me.spawnFacing:me.rotation)){needsRespawn=true;return;}
+            if(!scene.respawn(me.pending?me.spawnAt:me.position,me.pending?me.spawnFacing:me.rotation,!me.pending)){needsRespawn=true;return;}
             generation=me.generation;
             // The stock respawn may have enabled controls. Wait until the host accepts placement.
             if(me.pending){gated=false;gateControls(true);}
@@ -219,11 +249,11 @@ class Match {
             if(host){
                 if(me.acknowledge(generation)){
                     me.position=unity.value<Vec3>(unity.call(unity.transform(own.get()),"get_position"));
-                    me.rotation=me.spawnFacing;me.killer.clear();gateControls(false);needsRespawn=0;
+                    me.rotation=me.spawnFacing;me.killer.clear();me.grace.start(now);scene.guard_local_spawn(me.grace.until);gateControls(false);needsRespawn=0;
                 }
             }else{
                 auto placed=unity.value<Vec3>(unity.call(unity.transform(own.get()),"get_position"));
-                send("command",{{"k","placed"},{"g",generation},{"at",xyz(placed)}});
+                sendInput({{"k","placed"},{"g",generation},{"at",xyz(placed)}});
             }
         }
     }
@@ -235,8 +265,19 @@ class Match {
     void discardPresentation(const std::string& id){
         playback.erase(id);bodies.erase(id);
     }
+    void reserve_cover(const std::string& id,Actor& a){
+        const auto key=a.cover.key;
+        if(!a.hidden||key.empty()){
+            seats.release(id);a.cover={};a.deniedCover.clear();return;
+        }
+        if(seats.admit(id,key,scene.cover_in_reach(a.cover,a.position)))a.deniedCover.clear();
+        else {
+            a.deniedCover=key;a.cover={};a.hidden=false;
+            if(id==local)scene.leave_rejected_cover(key);
+        }
+    }
     void control(const std::string& id,const Json& command){
-        if(!host||!attached||!roster.count(id)||!command.is_object())return;
+        if(!host||!attached||!roster.count(id)||!command.is_object()||checkpoint.restoring||!checkpoint.accepts(command))return;
         auto kind=command.value("k",std::string());auto found=actors.find(id);
         if(found==actors.end()){
             if(kind!="pose" || command.value("g",-1)!=0 || !command.contains("pose"))return;
@@ -245,23 +286,30 @@ class Match {
         }
         auto& a=found->second;
         if(command.value("g",-1)!=a.generation)return;
-        if(kind=="respawn" && a.request(command.value("g",-1))){
-            a.spawnAt=scene.spawn();a.spawnFacing=scene.spawn_rotation();
+        const bool personalReturn=kind=="returnToCheckpoint" && id!=local && present(id,a);
+        if((personalReturn || (kind=="respawn" && a.dead)) && !a.pending){
+            Vec3 spawn;Quat facing;
+            if(!scene.safe_spawn(spawn,facing) || a.generation==std::numeric_limits<int>::max())return;
+            a.dead=true;
+            if(!a.request(command.value("g",-1)))return;
+            a.spawnAt=spawn;a.spawnFacing=facing;
+            seats.release(id);a.cover={};a.deniedCover.clear();
             if(!a.ackCapable){a.position=a.spawnAt;a.rotation=a.spawnFacing;}
             a.hidden=a.moving=a.running=false;
             if(id==local)localLife(a);
         }else if(kind=="placed" && id!=local && command.contains("at") && tuple(command["at"],3,10000)
-                 && expectedPlacement(vec(command["at"]),a.spawnAt,scene.entrance()) && a.acknowledge(command.value("g",-1))){
-            a.position=vec(command["at"]);a.rotation=a.spawnFacing;a.killer.clear();a.presence.confirm(connections.at(id));
+                 && expectedPlacement(vec(command["at"]),a.spawnAt,a.spawnAt) && a.acknowledge(command.value("g",-1))){
+            a.grace.start(clockTime());a.position=vec(command["at"]);a.rotation=a.spawnFacing;a.killer.clear();a.presence.confirm(connections.at(id));
         }else if(kind=="pose" && id!=local && a.pending && !a.ackCapable && command.contains("pose")){
             // Older clients report the new generation in their first pose after placement.
             Actor placed;
             if(!command.value("down",false) && placed.pose(command["pose"]) &&
-               expectedPlacement(placed.position,a.spawnAt,scene.entrance()) && a.acknowledge(command.value("g",-1))){
-                a.position=placed.position;a.rotation=a.spawnFacing;a.killer.clear();a.presence.confirm(connections.at(id));
+               expectedPlacement(placed.position,a.spawnAt,a.spawnAt) && a.acknowledge(command.value("g",-1))){
+                a.grace.start(clockTime());a.position=placed.position;a.rotation=a.spawnFacing;a.killer.clear();a.presence.confirm(connections.at(id));
             }
         }else if(kind=="pose" && id!=local && !a.dead && command.contains("pose")){
             if(!a.pose(command["pose"]))return;
+            reserve_cover(id,a);
             a.presence.confirm(connections.at(id));
             if(command.contains("intents"))scene.accept(command["intents"],a.position,id);
         }else if(kind=="pose" && id!=local && a.dead && !a.pending && command.contains("pose")){
@@ -276,15 +324,32 @@ class Match {
         VisualPose v;
         v.feet=a.position;v.feet.y+=a.feetOffset;v.rotation=a.rotation;v.generation=a.generation;
         v.gesture=a.gesture;v.height=a.height;v.moving=a.moving;v.running=a.running;v.hidden=a.hidden;v.dead=a.dead;
+        if(a.hidden&&!a.cover.key.empty()){
+            v.feet=a.cover.feet;v.underTable=scene.cover_type(a.cover.key)==3;
+        }
         v.gear=a.gear;v.bodyYaw=a.bodyYaw;
         playback[id].push(v,stamp,now);
     }
     void applyWorld(const Json& j,double now){
         if(!j.is_object()||j.value("format",0)!=1||!j.contains("actors")||!j["actors"].is_object())return;
+        const auto run = j.find("run");
+        if(run!=j.end() && !run->is_number_unsigned())return;
+        const uint64_t incomingRun=run==j.end()?0:run->get<uint64_t>();
+        if(incomingRun<checkpoint.run)return;
+        if(incomingRun>checkpoint.run){
+            // A rollback can land on the same objective with different doors, items and enemies.
+            if(lastAppliedPlayer.id && lastAppliedPlayer.get()==own.get()){
+                if(!reloadStation())return;
+                checkpoint.run=incomingRun;
+                return;
+            }
+            checkpoint.run=incomingRun;
+        }
         auto rev=j.value("revision",uint64_t(0));
         if(rev && rev<=appliedRevision)return;
         if(appliedRevision && rev>appliedRevision+1)skippedRevisions+=rev-appliedRevision-1;
         appliedRevision=rev;
+        if(lastAppliedPlayer.get()!=own.get())lastAppliedPlayer.reset(own.get());
         if(j.contains("station") && j["station"].is_object()){
             scene.apply(j["station"],j.value("t",now));
             authoritativeStory=scene.expected_story();
@@ -322,6 +387,7 @@ class Match {
             if(!roster.count(it.key()))continue;
             if(it.key()!=local && !it.value().value("ready",true)){
                 discardPresentation(it.key());
+                if(auto a=actors.find(it.key());a!=actors.end()){a->second.cover={};a->second.hidden=false;}
                 continue;
             }
             Actor a;
@@ -333,9 +399,20 @@ class Match {
                 a.spawnAt=vec(raw["spawn"]);a.spawnFacing=quat(raw["spawnQ"]);
             }
             a.killer=it.value().value("cause",std::string());
+            if(it.key()==local){
+                auto denied=it.value().find("deniedCover");
+                if(denied!=it.value().end() && denied->is_string())scene.leave_rejected_cover(denied->get<std::string>());
+            }
             actors[it.key()]=a;if(it.key()==local)localLife(a);
             else observe(it.key(),a,j.value("t",now),now);
         }
+    }
+    void present_covers(){
+        std::map<std::string,CoverPose> covers;
+        for(const auto& [id,a]:actors)
+            if(id!=local&&roster.count(id)&&(!host||present(id,a))&&a.hidden&&!a.dead&&!a.cover.key.empty())
+                covers.emplace(a.cover.key,a.cover);
+        scene.present_covers(covers);
     }
     void render(const char* directory,double now){
         if(playback.empty()){stationBeam.present(gearSource.originalShaderLight(),nullptr);return;}
@@ -371,6 +448,9 @@ class Match {
             Json clients=Json::object();for(const auto& [id,a]:actors)if(roster.count(id))clients[id]=a.story;
             info["playerStory"]=std::move(clients);
             info["station"]=scene.diagnostics();
+            Json localMetrics={{"op","localPanelMetrics"},{"fps",double(frames)/seconds},{"tickHz",double(netTicks)/seconds}};
+            if(!host && appliedRevision>0)localMetrics["localWorldDifferences"]=info["station"]["mismatches"];
+            net(localMetrics);
             info["sourceGear"]=gearSource.diagnostics();
             info["partnerUsesStationShader"]=stationBeam.assigned();
             Json equipment=Json::object();
@@ -415,6 +495,7 @@ class Match {
 public:
     void tick(const char* directory,void(*open)(),double now){
         if(!attached)entry.tick(now,open);
+        else pauseEntry.tick(now,open);
         if(attached){
             auto time=unity.core("Time");
             int frame=unity.value<int>(unity.stat(time,"get_frameCount"),-1);
@@ -434,7 +515,7 @@ public:
         if(!st.value("connected",false)||!st.value("started",false)){if(launched||attached)reset();return;}
         const auto incomingRoom=st.value("roomId",std::string());
         if(incomingRoom!=roomId){
-            reset();roomId=incomingRoom;storyRecovery={};
+            reset();lastAppliedPlayer.reset();roomId=incomingRoom;storyRecovery={};checkpoint={};
             if(unity.find("FPSPlayer(PC)")){reloading=true;}
         }
         host=st.value("host",false);local=st.value("localId",std::string());
@@ -459,6 +540,8 @@ public:
                 auto current=sockets.find(id);
                 if(current==sockets.end() || current->second!=prior){
                     discardPresentation(id);scene.forget_actor_sound(id);
+                    seats.release(id);
+                    if(auto a=actors.find(id);a!=actors.end()){a->second.cover={};a->second.hidden=false;}
                 }
             }
             connections=std::move(sockets);
@@ -508,30 +591,75 @@ public:
         }
         if(!attached)return;
         ++netTicks;
+        if(pauseRecover.exchange(false)){
+            if(host && checkpoint.available()){
+                auto previous=scene.capture();
+                if(reloadStation()){
+                    checkpoint.beginRestore(std::move(previous),now);
+                    return;
+                }
+            }else if(!host && arrived){
+                sendInput({{"k","returnToCheckpoint"},{"g",generation}});
+            }
+        }
+        if(host && checkpoint.restoring){
+            const auto& target=checkpoint.target();
+            const int wanted=target.at("story").get<int>();
+            if(scene.story_index()>0)scene.apply(target,0,true);
+            const int actual=scene.story_index();
+            Vec3 spawn{};Quat facing{};
+            const bool placed=actual==wanted && scene.safe_spawn(spawn,facing) && scene.respawn(spawn,facing,false);
+            if(!placed){
+                if(actual<=wanted && !checkpoint.expired(now,actual))return;
+                if(checkpoint.useFallback(now) && reloadStation()){
+                    net({{"op","checkpointNotice"},{"name","fallback"}});
+                    return;
+                }
+                unity.note("CASE co-op checkpoint unreachable; resuming the live station");
+            }
+            net({{"op","checkpointNotice"},{"name",placed ? (checkpoint.fallback?"restoredPrevious":"restored") : "failed"}});
+            if(placed){
+                auto& grace=actors[local].grace;
+                grace.start(now);
+                scene.guard_local_spawn(grace.until);
+            }
+            checkpoint.finishRestore();
+            sentWorld=nullptr;
+        }
         canSkip=host&&scene.can_skip_intro();
         if(skipRequested.exchange(false)&&canSkip && scene.skip_intro())canSkip=false;
         if(wantsRespawn.exchange(false) && (host||arrived)){
             Json req={{"k","respawn"},{"g",generation}};
-            if(host)control(local,req);else send("command",req);
+            if(host){req["run"]=checkpoint.run;control(local,req);}else sendInput(req);
         }
         for(auto i=playback.begin();i!=playback.end();){if(!roster.count(i->first)){bodies.erase(i->first);i=playback.erase(i);}else ++i;}
         if(host){
             Actor captured=ownPose();auto& previous=actors[local];
             if(!previous.pending && previous.generation<=generation){
-                captured.dead=previous.dead||scene.local_dead();captured.killer=previous.killer;
+                captured.grace=previous.grace;
+                captured.dead=previous.dead||(!captured.grace.active(now)&&scene.local_dead());captured.killer=previous.killer;
+                if(!captured.dead)reserve_cover(local,captured);
                 captured.generation=previous.generation;previous=captured;
             }
             std::map<std::string,Vec3> living,hiding;
+            std::map<std::string,std::string> coverKeys;
+            std::set<std::string> protectedActors;
             for(const auto& x:actors){
                 if(x.second.dead||x.second.pending||!present(x.first,x.second))continue;
-                (x.second.hidden?hiding:living)[x.first]=x.second.position;
+                if(x.second.grace.active(now))protectedActors.insert(x.first);
+                if(x.second.hidden && !x.second.cover.key.empty()){
+                    hiding[x.first]=x.second.cover.feet;
+                    coverKeys.emplace(x.first,x.second.cover.key);
+                }
+                else (x.second.hidden?hiding:living)[x.first]=x.second.position;
             }
-            scene.target(living,local,hiding);
+            scene.target(living,local,hiding,coverKeys,protectedActors);
             for(auto& [id,enemy]:scene.take_kills()){
                 auto found=actors.find(id);
-                if(found==actors.end()||!present(id,found->second)||found->second.pending||!found->second.killer.empty())continue;
+                if(found==actors.end()||!present(id,found->second)||found->second.pending||found->second.grace.active(now)||!found->second.killer.empty())continue;
                 actors[id].dead=true;actors[id].killer=enemy;
-                scene.witness_death(enemy,id,actors[id].position,actors[id].hidden);
+                scene.witness_death(enemy,id,actors[id].cover.key.empty()?actors[id].position:actors[id].cover.feet,actors[id].hidden);
+                seats.release(id);
             }
             localLife(actors[local]);
             Json poses=Json::object();
@@ -547,11 +675,21 @@ public:
                 scene.actor_gear(id,a.gear.torchSwitch,a.gear.tabletUp,a.position,muted,id==local);
                 poses[id]=a.encode();observe(id,a,now,now);
             }
-            Json world={{"format",1},{"actors",std::move(poses)},{"station",scene.capture()}};
+            present_covers();
+            Json station=scene.capture();
+            checkpoint.remember(scene.checkpoint_marker(),station);
+            checkpointAvailable=checkpoint.available();
+            Json world={{"format",1},{"run",checkpoint.run},{"actors",std::move(poses)},{"station",std::move(station)}};
             const auto membership=st.value("membership",uint64_t(0));
             if(membership!=publishedMembership || world!=sentWorld || now-lastPublished>=1){
                 world["t"]=now;world["revision"]=publishedRevision+1;
-                if(net({{"op","world"},{"data",world.dump()},{"membership",membership}}).value("ok",false)){
+                Json latestPanel={{"story",scene.story_index()},{"actors",Json::object()}};
+                for(const auto& [id,a]:actors)if(roster.count(id))
+                    latestPanel["actors"][id]={{"look",a.outfit},{"ready",present(id,a)},{"dead",a.dead},{"pending",a.pending},{"story",a.story}};
+                Json publish={{"op","world"},{"data",world.dump()},{"membership",membership}};
+                if(latestPanel!=lastPanelSample||membership!=publishedMembership)publish["panelSample"]=latestPanel;
+                if(net(publish).value("ok",false)){
+                    lastPanelSample=std::move(latestPanel);
                     publishedMembership=membership;++publishedRevision;lastPublished=now;
                     world.erase("t");world.erase("revision");sentWorld=std::move(world);
                 }
@@ -560,10 +698,11 @@ public:
             auto intents=scene.local_intents();
             if(!pendingWorld.is_null()){auto w=std::move(pendingWorld);pendingWorld=nullptr;applyWorld(w,now);}
             if(!attached||!arrived)return;
+            present_covers();
             auto me=ownPose();
             Json pose=me.encode();
             if(pose!=sentPose || !intents.empty() || now-lastPose>=1){
-                if(send("command",{{"k","pose"},{"g",generation},{"pose",pose},{"intents",std::move(intents)}})){
+                if(sendInput({{"k","pose"},{"g",generation},{"pose",pose},{"intents",std::move(intents)}})){
                     sentPose=std::move(pose);lastPose=now;
                 }
             }
@@ -580,6 +719,8 @@ extern "C" void case_game_appearance(int index){selected=index>=0&&index<4?index
 extern "C" int case_game_can_skip_intro(){return canSkip.load()?1:0;}
 extern "C" void case_game_skip_intro(){skipRequested=true;}
 extern "C" void case_game_respawn(){wantsRespawn=true;}
+extern "C" void case_game_pause_recover(){pauseRecover=true;}
+extern "C" int case_game_has_checkpoint(){return checkpointAvailable.load()?1:0;}
 extern "C" void case_game_retry_launch(){retryLaunch=true;}
 extern "C" int case_game_station_attached(){return stationReady.load()?1:0;}
 extern "C" int case_game_needs_respawn(){return needsRespawn.load();}

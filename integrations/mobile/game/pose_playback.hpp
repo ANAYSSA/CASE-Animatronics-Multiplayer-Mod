@@ -11,7 +11,7 @@ struct VisualPose {
     Quat rotation{};
     float height{2.4f};
     int generation{},gesture{};
-    bool moving{}, running{}, hidden{}, dead{};
+    bool moving{}, running{}, hidden{}, dead{}, underTable{};
     float bodyYaw{};
     GearState gear;
 };

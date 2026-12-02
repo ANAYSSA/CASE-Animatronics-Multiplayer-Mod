@@ -11,8 +11,6 @@ const AcousticRoom* SpatialVoices::room(Vec3 point)const {
 }
 void SpatialVoices::attach(const std::map<Obj,std::vector<Obj>>& boxes) {
     rooms.clear();volumeCount=0;
-    auto source=unity.cls("UnityEngine.AudioModule.dll","UnityEngine","AudioSource");
-    playWithSampleDelay=unity.method(source,"PlayHelper","UnityEngine.AudioSource,System.UInt64");
     for(auto area:unity.all(unity.game("RoomSystem"))){
         auto owned=boxes.find(unity.go(area));
         if(owned==boxes.end())continue;
@@ -50,19 +48,9 @@ bool SpatialVoices::voice(Obj clip,Vec3 point,float gain,float range,double now,
     unity.call(audio,"set_maxDistance","System.Single",{&range});
     unity.call(audio,"set_volume","System.Single",{&gain});
     unity.call(audio,"set_clip","UnityEngine.AudioClip",{clip});
-    slot->start=now+delay;
-    slot->end=slot->start+std::clamp(unity.value<float>(unity.call(clip,"get_length"),1.f),.03f,30.f);
-    slot->pending=false;
+    slot->reflection.schedule(now,delay);
+    slot->end=slot->reflection.at+std::clamp(unity.value<float>(unity.call(clip,"get_length"),1.f),.03f,30.f);
     if(delay<=0)unity.call(audio,"Play");
-    else if(playWithSampleDelay){
-        // Both original engines use 44.1-kHz reference samples for AudioSource.Play(delay).
-        uint64_t samples=static_cast<uint64_t>(std::llround(delay*44100.0));
-        Obj error=nullptr;
-        void* arguments[]={audio,&samples};
-        unity.runtime_invoke(playWithSampleDelay,nullptr,arguments,&error);
-        if(error)slot->pending=true;
-        else ++scheduledReflections;
-    }else slot->pending=true;
     return true;
 }
 bool SpatialVoices::play(Obj clip,Vec3 point,Vec3 listener,float volume,float range,bool clearLine,double now) {
@@ -78,12 +66,11 @@ bool SpatialVoices::play(Obj clip,Vec3 point,Vec3 listener,float volume,float ra
     return true;
 }
 void SpatialVoices::update(double now) {
-    for(auto& v:voices)if(v.pending && now>=v.start){
-        if(now<v.end && unity.alive(v.audio.get())){
-            v.end+=now-v.start;
-            unity.call(v.audio.get(),"Play");
-        }
-        v.pending=false;
+    for(auto& v:voices){
+        if(!v.reflection.take(now,v.end) || !unity.alive(v.audio.get()))continue;
+        v.end+=now-v.reflection.at;
+        unity.call(v.audio.get(),"Play");
+        ++playedReflections;
     }
 }
 }

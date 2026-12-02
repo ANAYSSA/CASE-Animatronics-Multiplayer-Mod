@@ -40,6 +40,16 @@ int main() {
         assert(covered); // a thin obstruction at the side of the capsule between sphere centres
     }
     assert(!shape.checkClearance(0, [&](float, float) { return false; }));
+    BreakerRequest breaker;
+    assert(!breaker.pending(5));
+    breaker.activate(5);
+    breaker.acknowledge(false); // Old snapshots arrive during physical interaction.
+    assert(breaker.pending(5.6) && !breaker.pending(8));
+    breaker.activate(10);
+    breaker.acknowledge(true);
+    assert(!breaker.pending(10.6));
+    breaker.acknowledge(false); // A later story reset never recreates the request.
+    assert(!breaker.pending(11));
     PickupClaim claim;
     assert(claim.available() && claim.reserve(1));
     assert(!claim.reserve(1));

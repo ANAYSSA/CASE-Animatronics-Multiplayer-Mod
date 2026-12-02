@@ -31,8 +31,14 @@ inline std::optional<rig::Grip> grip(Vec3 wrist,Vec3 middle,Vec3 index,Vec3 litt
     else {float s=2*std::sqrt(1+z.z-x.x-y.y);q={(z.x+x.z)/s,(z.y+y.z)/s,s/4,(x.y-y.x)/s};}
     return rig::Grip{mix(wrist,middle,.68f),q};
 }
+inline Quat inverseRotation(Quat q){return {-q.x,-q.y,-q.z,q.w};}
+inline Quat aimedBody(Quat aim,Quat beamInGrip,Quat bodyInGrip){
+    // Preserve the retail mesh-to-light offset, independent of the substitute
+    // character's wrist pose. The grip continues to own the physical position.
+    return rig::multiply(aim,rig::multiply(inverseRotation(beamInGrip),bodyInGrip));
+}
 inline Placement relative(const rig::Grip& g,Vec3 position,Quat rotation,Vec3 scale){
-    Quat inverse{-g.orientation.x,-g.orientation.y,-g.orientation.z,g.orientation.w};
+    Quat inverse=inverseRotation(g.orientation);
     return {rig::Rotation(inverse).apply(rig::sub(position,g.position)),rig::multiply(inverse,rotation),scale};
 }
 inline std::optional<Placement> underScale(Vec3 s,Placement p){

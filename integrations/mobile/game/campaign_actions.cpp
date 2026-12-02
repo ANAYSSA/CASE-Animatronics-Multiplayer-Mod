@@ -109,7 +109,8 @@ struct CampaignActions::Data {
     std::string listener, mine, nonce;
     int mineStage{-1}, serial{}, nativeResult{};
     double nextSend{}, openedAt{}, lastKeep{}, lastClaim{}, lastConfirmed{};
-    Ref player, story, board, energy, phonePoint, phoneInput, phoneCallback;
+    Ref player, story, board, energy, reservedPoint, reservedInput, reservedCallback;
+    const char *reservedEvent="OnInteract";
     float battery() const {
         return std::clamp(unity.value<float>(unity.call(energy.get(), "get_Energy")), 0.f, 1.f);
     }
@@ -130,32 +131,39 @@ struct CampaignActions::Data {
             return kind == "PlayInQuest" && unity.field(p, "Quest") == f.script.get();
         return true;
     }
-    void releasePhoneCallback(bool restore) {
-        if (restore && unity.alive(phonePoint.get()) && point() == phonePoint.get() &&
-            unity.alive(phoneInput.get()) && phoneCallback.get()) {
-            auto current = unity.field(phoneInput.get(), "OnInteract");
+    void releaseStoryCallback(bool restore) {
+        if (restore && unity.alive(reservedPoint.get()) && point() == reservedPoint.get() &&
+            unity.alive(reservedInput.get()) && reservedCallback.get()) {
+            auto current = unity.field(reservedInput.get(), reservedEvent);
             auto combined = unity.stat(unity.system("Delegate"), "Combine", "System.Delegate,System.Delegate",
-                                       {current, phoneCallback.get()});
+                                       {current, reservedCallback.get()});
             if (combined)
-                setRef(phoneInput.get(), "OnInteract", combined);
+                setRef(reservedInput.get(), reservedEvent, combined);
         }
-        phonePoint.reset();
-        phoneInput.reset();
-        phoneCallback.reset();
+        reservedPoint.reset();
+        reservedInput.reset();
+        reservedCallback.reset();
     }
-    void reservePhoneCallback() {
+    void reserveStoryCallback() {
+        if (host) return; // Restoring a host checkpoint must retain its original objective subscriber.
         auto p = point();
-        if (p == phonePoint.get() && phoneCallback.get())
+        if (p == reservedPoint.get() && reservedCallback.get())
             return;
-        if (phoneCallback.get())
-            releasePhoneCallback(false);
+        if (reservedCallback.get())
+            releaseStoryCallback(false);
         const auto name = type(p);
-        if (!phoneStory(name))
-            return;
-        auto source = unity.field(p, name == "PhoneInCorridor" ? "_phoneInteractable" : "_interactPhone");
+        const char *sourceField=nullptr;
+        if (phoneStory(name)) {
+            sourceField=name=="PhoneInCorridor" ? "_phoneInteractable" : "_interactPhone";
+            reservedEvent="OnInteract";
+        } else if (name=="EnableElectrobox" || name=="EnableElectrobox2") {
+            sourceField=name=="EnableElectrobox" ? "LinkToElectrobox" : "LinkToElectrobox2";
+            reservedEvent="OnStateChange";
+        } else return;
+        auto source = unity.field(p, sourceField);
         if (!unity.alive(source))
             return; // Wait for original Start to register this precise listener.
-        auto combined = unity.field(source, "OnInteract");
+        auto combined = unity.field(source, reservedEvent);
         if (!combined)
             return;
         auto callbacks = unity.call(combined, "GetInvocationList");
@@ -166,18 +174,19 @@ struct CampaignActions::Data {
             auto handler = subscribers[i];
             if (unity.call(handler, "get_Target") != p)
                 continue;
-            // Keep unrelated handlers and the original crosshair/collider. Only the
-            // current StoryPoint's own private camera/dialogue waits for its lease.
+            // The original breaker calls LineStory.Next synchronously. Only the host
+            // advances that objective. Phones resume their own dialogue after a lease.
+            // Other subscribers, the physical action and its crosshair remain active.
             auto remove = unity.method(unity.system("Delegate"), "Remove", "System.Delegate,System.Delegate");
             if (!remove)
                 return;
             void *args[] = {combined, handler};
             Obj error = nullptr;
             auto others = unity.runtime_invoke(remove, nullptr, args, &error);
-            if (!error && setRef(source, "OnInteract", others)) {
-                phonePoint.reset(p);
-                phoneInput.reset(source);
-                phoneCallback.reset(handler);
+            if (!error && setRef(source, reservedEvent, others)) {
+                reservedPoint.reset(p);
+                reservedInput.reset(source);
+                reservedCallback.reset(handler);
             }
             return;
         }
@@ -294,7 +303,7 @@ struct CampaignActions::Data {
 CampaignActions::CampaignActions() : d(new Data) {}
 CampaignActions::~CampaignActions() {
     d->endMine();
-    d->releasePhoneCallback(true);
+    d->releaseStoryCallback(true);
     for (auto &[key, f] : d->fixtures) {
         (void)key;
         block(f, false);
@@ -363,7 +372,7 @@ void CampaignActions::press(Obj obj) {
     if (i == d->byComponent.end())
         return;
     auto &f = d->fixtures.at(i->second);
-    if ((f.kind == Use::cards || (f.kind == Use::phone && obj == d->phoneInput.get())) && d->designated(f)) {
+    if ((f.kind == Use::cards || (f.kind == Use::phone && obj == d->reservedInput.get())) && d->designated(f)) {
         auto stage = unity.value<int>(unity.call(d->story.get(), "GetIndex"));
         d->startMine(f.key, stage, d->lastKeep);
     }
@@ -372,7 +381,7 @@ void CampaignActions::frame(int stage, double now) {
     d->lastKeep = now;
     if (d->host)
         return;
-    d->reservePhoneCallback();
+    d->reserveStoryCallback();
     auto board = d->board.get();
     if (isActive(board) && d->mine.empty()) {
         auto it = d->byComponent.find(unity.field(board, "_quest"));
@@ -436,8 +445,8 @@ CampaignActions::json CampaignActions::capture(int stage, double now) {
     }
     return result;
 }
-void CampaignActions::apply(const json &stateObj, int stage, double now) {
-    if (d->host || !stateObj.is_object())
+void CampaignActions::apply(const json &stateObj, int stage, double now, bool restoreHost) {
+    if ((d->host && !restoreHost) || !stateObj.is_object())
         return;
     auto props = stateObj.find("fixtures");
     if (props != stateObj.end() && props->is_object())
@@ -521,7 +530,7 @@ void CampaignActions::apply(const json &stateObj, int stage, double now) {
                 f.canonical = occupied;
             }
         }
-    d->reservePhoneCallback();
+    d->reserveStoryCallback();
     const auto action = stateObj.find("action");
     for (auto &[key, f] : d->fixtures) {
         if (f.kind != Use::phone && f.kind != Use::cards)
@@ -544,9 +553,9 @@ void CampaignActions::apply(const json &stateObj, int stage, double now) {
         }
         if (action->value("token", "") == d->nonce) {
             d->lastConfirmed = now;
-            if (local.kind == Use::phone && !d->phoneStarted && d->phonePoint.get() == d->point() &&
-                local.interact.get() == d->phoneInput.get() && d->phoneCallback.get()) {
-                d->phoneStarted = invoke(d->phoneCallback.get(), "Invoke");
+            if (local.kind == Use::phone && !d->phoneStarted && d->reservedPoint.get() == d->point() &&
+                local.interact.get() == d->reservedInput.get() && d->reservedCallback.get()) {
+                d->phoneStarted = invoke(d->reservedCallback.get(), "Invoke");
             }
             d->acknowledged = action->value("acked", size_t(0));
             if (!d->boardApplied && local.kind == Use::cards && action->contains("faces"))

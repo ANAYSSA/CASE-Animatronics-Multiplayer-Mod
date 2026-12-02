@@ -14,6 +14,8 @@ The eight CASE skills in `.agents/skills` cover world state, transport, AI, repl
 
 ## Acceptance for the next playable release
 
+Keep only the current released APK and IPA in the user's CASE-Coop downloads folder. Stage candidates privately. After verifying both new release downloads, replace the previous local pair and move superseded installers to the macOS Trash. Preserve the original game inputs, signing material, saves and projects.
+
 Record the exact candidate, both device platforms, host direction, scenario, expected and observed outcomes. Mark local tests, measurements on one device and paired tests separately. Run both iPhone-host and Android-host, initial entry and mid-game join, host intro skip and reconnect. Verify the same objective, door, key, timer, light and enemy on both screens. Include a guest attracting an enemy, individual and simultaneous deaths, at least eleven repeated respawns with movement, original death presentation and uninterrupted progress for the surviving teammate.
 
 Record frame times, traffic, effective tick rates and memory across a sustained session and after reconnect. Exercise a LAN with no internet while preserving peer connectivity. Check installed app versions, archive hashes and in-place upgrades. Re-run the affected hardware scenarios on the independently reviewed candidate before publishing. Keep unverified rows visible in the test report.

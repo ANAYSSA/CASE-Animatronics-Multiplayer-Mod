@@ -36,6 +36,8 @@ const (
 	worldDelta
 	ping
 	pong
+	roomDetails
+	udpOffer
 )
 const maxInput = 16 * 1024
 const maxWorld = 1024 * 1024
@@ -162,7 +164,9 @@ type peer struct {
 	extended                                                    atomic.Bool
 	rxBytes, txBytes, rxMessages, txMessages, coalesced, deltas atomic.Uint64
 	// Accessed under the owning session lock.
-	lastProbe                      time.Time
+	udp                            *udpMonitor
+	udpRequested, udpAttempted     bool
+	lastProbe, lastPanel           time.Time
 	pingToken, lastSample, samples uint64
 	rtt, jitter                    float64
 }
@@ -207,8 +211,13 @@ func (p *peer) take() []byte {
 	p.latest = nil
 	return b
 }
+func requiresFullWorld(last, now time.Time) bool {
+	return last.IsZero() || now.Sub(last) >= 5*time.Second
+}
+
 func (p *peer) writeLoop() {
 	var baseline []byte
+	var lastFull time.Time
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	defer p.close()
@@ -229,13 +238,20 @@ func (p *peer) writeLoop() {
 			}
 			if b[4] == world && p.extended.Load() {
 				current := b[5:]
-				if delta := encodeWorldDelta(baseline, current); delta != nil {
+				now := time.Now()
+				var delta []byte
+				if !requiresFullWorld(lastFull, now) {
+					delta = encodeWorldDelta(baseline, current)
+				}
+				if delta != nil {
 					b = deltaPacket(delta)
 					p.deltas.Add(1)
+				} else {
+					lastFull = now
 				}
 				baseline = current
 			}
-			if p.writeFrame(b) != nil {
+			if p.writeFrame(b) != nil || b[4] == reject {
 				return
 			}
 		}

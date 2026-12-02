@@ -115,15 +115,28 @@ inline AcousticPath acousticPath(Vec3 emit,Vec3 listener,float range,bool clear,
     if(!clear)path.gain*=sourceRoom && listenerRoom && sourceRoom!=listenerRoom?.20f:.31f;
     if(!sourceRoom || sourceRoom!=listenerRoom || !clear)return path;
     float shortest=range;
-    for(bool x:{true,false}){
-        const auto limits=sourceRoom->walls(emit,x);
-        for(float wall:{limits.first,limits.second}){
+    for(const auto& box:sourceRoom->boxes)for(bool x:{true,false}){
+        const float center=x?box.center.x:box.center.z, extent=x?box.extents.x:box.extents.z;
+        const float sourceAxis=x?emit.x:emit.z, earAxis=x?listener.x:listener.z;
+        for(int outward:{-1,1}){
+            const float wall=center+outward*extent;
+            // Both rays have to reach the face from the room side.
+            if(outward*(sourceAxis-wall)>=0 || outward*(earAxis-wall)>=0)continue;
             Vec3 image=emit;
-            if(x)image.x=2*wall-emit.x;
-            else image.z=2*wall-emit.z;
+            const float reflectedAxis=2*wall-sourceAxis;
+            if(x)image.x=reflectedAxis;else image.z=reflectedAxis;
             const float xx=image.x-listener.x, zz=image.z-listener.z;
             const float reflected=std::sqrt(xx*xx+dy*dy+zz*zz);
             if(reflected-distance<1.f || reflected>=shortest)continue;
+            // Intersect the ear-to-image ray with this finite face. At concave
+            // corners a face which exists at the emitter may be interior here.
+            const float t=(wall-earAxis)/(reflectedAxis-earAxis);
+            Vec3 hit{listener.x+t*xx,listener.y+t*(emit.y-listener.y),listener.z+t*zz};
+            const float cross=x?hit.z:hit.x, faceCross=x?box.center.z:box.center.x;
+            if(std::abs(cross-faceCross)>(x?box.extents.z:box.extents.x)+.001f ||
+               std::abs(hit.y-box.center.y)>box.extents.y+.08f)continue;
+            const auto limits=sourceRoom->walls(hit,x);
+            if(std::abs(wall-(outward<0?limits.first:limits.second))>.001f)continue;
             shortest=reflected;
             path.reflectionPoint=image;
             path.reflection=.12f*path.gain;
@@ -132,15 +145,29 @@ inline AcousticPath acousticPath(Vec3 emit,Vec3 listener,float range,bool clear,
     }
     return path;
 }
+// Reflections use the next Unity frame at or after their acoustic delay.
+struct ReflectionStart {
+    double at{};
+    bool pending{};
+    void schedule(double now,double delay) {
+        at=now+delay;
+        pending=delay>0;
+    }
+    bool take(double now,double end) {
+        if(!pending || now<at)return false;
+        pending=false;
+        return now<end;
+    }
+};
+
 class SpatialVoices {
-    struct Voice {Ref owner,audio;double start{},end{};bool pending{};};
+    struct Voice {Ref owner,audio;ReflectionStart reflection;double end{};};
     std::array<Voice,24> voices;
-    Method playWithSampleDelay{};
     std::vector<AcousticRoom> rooms;
     const AcousticRoom* room(Vec3 p)const;
     bool voice(Obj clip,Vec3 point,float volume,float range,double now,double delay);
   public:
-    unsigned played{},occluded{},reflections{},scheduledReflections{},dropped{},volumeCount{};
+    unsigned played{},occluded{},reflections{},playedReflections{},dropped{},volumeCount{};
     float lastReflectionGain{},lastReflectionDelay{};
     size_t room_count()const{return rooms.size();}
     void attach(const std::map<Obj,std::vector<Obj>>& boxes);

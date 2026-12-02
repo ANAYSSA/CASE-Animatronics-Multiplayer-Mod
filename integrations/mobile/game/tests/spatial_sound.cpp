@@ -3,6 +3,14 @@
 #include <cmath>
 using namespace station;
 int main() {
+    ReflectionStart echo;
+    echo.schedule(3.0,.035);
+    assert(!echo.take(3.020,3.2) && echo.take(3.044,3.2) && !echo.take(3.05,3.2));
+    echo.schedule(4.0,.030);
+    assert(!echo.take(4.5,4.15) && !echo.take(5.,5.5));
+    echo.schedule(6.0,.040);
+    echo.schedule(6.01,0); // Quiet direct replacement must clear an old pending echo.
+    assert(!echo.take(6.1,6.5));
     SoundJournal journal;
     SoundCursor client;
     int played=0;
@@ -53,6 +61,20 @@ int main() {
     assert(walls.first<6.2f && walls.second>24.6f);
     auto multi=acousticPath(foot,ear,24,true,&b9,&b9);
     assert(multi.reflection>0 && multi.delay>=.006f);
+    // In the overlapping L-shaped room, z=2 is a wall near the source only.
+    // At the actual bounce (x=1.45,z=2) both sides of that plane are in the room.
+    AcousticRoom elbow{{{{2,1,1},{2,1,1}},{{1,1,3},{1,1,3}}}};
+    Vec3 speaker{2.2f,1,.9f},listenerAt{.7f,1,.9f};
+    assert(elbow.contains({1.45f,1,1.8f})&&elbow.contains({1.45f,1,2.2f}));
+    auto bounce=acousticPath(speaker,listenerAt,24,true,&elbow,&elbow);
+    assert(bounce.reflection>0);
+    // The shortest eligible exterior face is x=0. Trace listener→virtual source
+    // and verify that it hits a boundary with open space on exactly one side.
+    assert(std::abs(bounce.reflectionPoint.x+speaker.x)<.0001f);
+    auto t=-listenerAt.x/(bounce.reflectionPoint.x-listenerAt.x);
+    float bounceZ=listenerAt.z+t*(bounce.reflectionPoint.z-listenerAt.z);
+    assert(t>0&&t<1&&std::abs(bounceZ-.9f)<.0001f);
+    assert(elbow.contains({.2f,1,bounceZ})&&!elbow.contains({-.2f,1,bounceZ}));
     StepInput step; assert(!step.consume(100,0,1,false)); assert(step.consume(101,0,1.2,false));
     assert(!step.consume(101,0,1.4,false)); assert(!step.consume(102,0,1.45,true));
     assert(!step.consume(102,0,1.5,false)); assert(!step.consume(103,1590,1.7,false));
